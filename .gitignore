@@ -1,0 +1,8 @@
+bin/
+/dfcode-relay
+*.test
+*.out
+coverage.html
+.env
+.env.local
+.DS_Store

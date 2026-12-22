@@ -1,0 +1,38 @@
+[Unit]
+Description=DFCode Standalone WebSocket Relay (instance %i)
+Documentation=https://github.com/Xingyuan-Shusuan/Sayreason-relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dfcode-relay
+Group=dfcode-relay
+EnvironmentFile=/etc/dfcode-relay/relay.env
+Environment=RELAY_LISTEN_ADDR=127.0.0.1:%i
+Environment=RELAY_NODE_ID=relay-%H-%i
+ExecStart=/usr/local/bin/dfcode-relay
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=2s
+
+# High-concurrency socket & memory limits
+LimitNOFILE=500000
+LimitNPROC=65535
+MemoryMax=16G
+TasksMax=infinity
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/dfcode-relay
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dfcode-relay-%i
+
+[Install]
+WantedBy=multi-user.target
