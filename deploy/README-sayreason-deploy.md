@@ -6,7 +6,7 @@ This guide covers one-command containerized deployment (and systemd bare-metal a
 | --- | --- | --- | --- | --- |
 | `sayreason-peer-hub` | `4298` (`PEER_HUB_PORT`) | `GET /health`, `GET /v1/health` | `/data` (`peer-hub.sqlite`, `-wal`, `-shm`, `backups/`) | `sayreason` (`10001:10001`) |
 | `sayreason-relay` | `7401` (`RELAY_PORT`, HA: `7402`) | `GET /healthz` (liveness), `GET /readyz` (readiness / 503 while draining) | Stateless (optional Redis for multi-node) | `sayreason` (`10001:10001`) |
-| `sayreason-redis` *(optional)* | `6379` (internal only) | `redis-cli ping` | `/data` (`redis_data`) | Official `redis:7-alpine` |
+| `sayreason-redis` *(optional)* | `6379` (internal only) | `redis-cli ping` | `/data` (`redis_data`) | `redis` (`redis:7-alpine`) |
 
 > **Legacy Compatibility Guarantee**: Existing DFCode bare-metal templates (`dfcode-peer-hub.service`, `dfcode-relay@.service`, `deploy.sh`, `rolling-deploy.sh`, `nginx.conf`) remain untouched so existing DFCode deployments keep running side by side without disruption.
 
@@ -88,8 +88,8 @@ Designed for single-tenant private enterprise networks (including air-gapped env
   # On air-gapped target host:
   docker load -i sayreason-stack-images.tar
   ```
-  > Note: `Sayreason-peer-hub` has zero runtime npm dependencies, so its `Dockerfile` also supports offline source builds if the base image `oven/bun:1.3-slim` is cached locally.
-- **Private Enterprise Root CA**: Mount the corporate CA bundle into `/etc/ssl/certs/corp-ca.crt:ro` (see commented `volumes` lines in `deploy/docker-compose.sayreason.yml`) or rebuild a thin corporate CA layer with `update-ca-certificates`.
+  > Note: For fully air-gapped Form C hosts, deliver prebuilt images via `docker save`/`docker load` above (or configure an internal apt/apk mirror). `Sayreason-peer-hub` has zero runtime npm dependencies, so if building from source with a locally cached `oven/bun:1.3-slim` base image, pass `--build-arg INSTALL_OS_PKGS=false` to skip `apt-get`.
+- **Private Enterprise Root CA**: Mount the corporate CA bundle into `/etc/ssl/certs/corp-ca.crt:ro` on `sayreason-peer-hub`, `sayreason-relay`, and `sayreason-relay-2` (HA) — see the commented `volumes` lines in `deploy/docker-compose.sayreason.yml` — **and set `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/corp-ca.crt` in `.env`** so Bun/BoringSSL inside `sayreason-peer-hub` trusts the private CA (Go's `crypto/x509` in `sayreason-relay` loads `/etc/ssl/certs/*.crt` automatically). Alternatively, rebuild a thin corporate CA layer with `update-ca-certificates`.
 - **Bare-Metal / systemd Alternative**: If Docker is disallowed on customer VMs, use the dedicated Sayreason systemd units:
   - Peer Hub: `Sayreason-peer-hub/deploy/sayreason-peer-hub.service` (env file `/etc/sayreason-peer-hub/peer-hub.env`, data `/var/lib/sayreason-peer-hub`)
   - Relay: `Sayreason-relay/deploy/sayreason-relay@.service` (env file `/etc/sayreason-relay/relay.env`, instances `sayreason-relay@7401` and `sayreason-relay@7402`)
@@ -208,9 +208,9 @@ curl -fsS http://127.0.0.1:4298/health && echo
 
 ---
 
-## 7. Updating Live Test Stack (`221.0.79.251`)
+## 7. Co-Deploying Alongside Legacy DFCode Services
 
-When rolling out containerized Sayreason services alongside legacy DFCode services on the shared test host (`221.0.79.251`):
+When rolling out containerized Sayreason services alongside legacy DFCode services on a shared host (`<STAGING_HOST_IP>`):
 
 1. **Avoid port collisions with legacy DFCode systemd services**:
    - Check occupied ports first (`ss -tlnp | grep -E '4298|7401|7402'`).

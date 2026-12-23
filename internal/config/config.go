@@ -18,8 +18,9 @@ const (
 	BrandDFCode    = "dfcode"
 	BrandSayreason = "sayreason"
 
-	DefaultListenAddr           = ":7401"
-	DefaultAdminBaseURL         = "https://user.dfcode.cn"
+	DefaultListenAddr            = ":7401"
+	DefaultAdminBaseURL          = "https://user.dfcode.cn"
+	DefaultSayreasonAdminBaseURL = "https://user.sayreason.com"
 	DefaultAdminAudience        = "assistant-relay"
 	DefaultJWKSRefreshSeconds   = 300
 	DefaultAdminMaxQPS          = 20.0
@@ -152,12 +153,14 @@ func LoadFromEnv() (Config, error) {
 		cfg.AdminBaseURL = strings.TrimRight(v, "/")
 	} else if v := strings.TrimSpace(os.Getenv("ADMIN_BASE_URL")); v != "" {
 		cfg.AdminBaseURL = strings.TrimRight(v, "/")
+	} else if cfg.Brand == BrandSayreason {
+		cfg.AdminBaseURL = DefaultSayreasonAdminBaseURL
 	}
 	if v := strings.TrimSpace(os.Getenv("RELAY_ADMIN_JWKS_URL")); v != "" {
 		cfg.AdminJWKSURL = v
-	} else if v := strings.TrimSpace(os.Getenv("SAYREASON_ADMIN_JWKS_URL")); v != "" {
-		cfg.AdminJWKSURL = v
 	} else if v := strings.TrimSpace(os.Getenv("SAYREASON_JWKS_URL")); v != "" {
+		cfg.AdminJWKSURL = v
+	} else if v := strings.TrimSpace(os.Getenv("SAYREASON_ADMIN_JWKS_URL")); v != "" {
 		cfg.AdminJWKSURL = v
 	}
 	if v := strings.TrimSpace(os.Getenv("RELAY_ADMIN_ISSUER")); v != "" {

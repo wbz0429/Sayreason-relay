@@ -33,10 +33,12 @@ x-common-logging: &common-logging
 x-relay-environment: &relay-environment
   TZ: ${TZ:-Asia/Shanghai}
   SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
-  SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-https://user.sayreason.com}
-  SAYREASON_ADMIN_ORIGIN: ${SAYREASON_ADMIN_ORIGIN:-https://user.sayreason.com}
+  SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+  SAYREASON_ADMIN_ORIGIN: ${SAYREASON_ADMIN_ORIGIN:-}
+  RELAY_ADMIN_JWKS_URL: ${RELAY_ADMIN_JWKS_URL:-}
   SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
   SAYREASON_ADMIN_JWKS_URL: ${SAYREASON_ADMIN_JWKS_URL:-}
+  RELAY_ADMIN_ISSUER: ${RELAY_ADMIN_ISSUER:-}
   SAYREASON_ADMIN_ISSUER: ${SAYREASON_ADMIN_ISSUER:-}
   RELAY_AUTH_MODE: ${RELAY_AUTH_MODE:-hybrid}
   RELAY_ADMIN_AUDIENCE: ${RELAY_ADMIN_AUDIENCE:-assistant-relay}
@@ -44,7 +46,7 @@ x-relay-environment: &relay-environment
   RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
   RELAY_PUBLIC_WS_URL: ${RELAY_PUBLIC_WS_URL:-wss://relay.sayreason.com/v1/ws}
   RELAY_PUBLIC_BASE_URL: ${RELAY_PUBLIC_BASE_URL:-https://relay.sayreason.com}
-  RELAY_CORS_ORIGINS: ${RELAY_CORS_ORIGINS:-*}
+  RELAY_CORS_ORIGINS: ${RELAY_CORS_ORIGINS:-}
   RELAY_ED25519_SEED_HEX: ${RELAY_ED25519_SEED_HEX:-}
   RELAY_ED25519_PREV_PUBKEYS_HEX: ${RELAY_ED25519_PREV_PUBKEYS_HEX:-}
   RELAY_SHARD_SECRET: ${RELAY_SHARD_SECRET:-}
@@ -105,15 +107,17 @@ services:
     environment:
       NODE_ENV: production
       TZ: ${TZ:-Asia/Shanghai}
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}
       SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
-      SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-https://user.sayreason.com}
-      SAYREASON_ADMIN_ORIGIN: ${SAYREASON_ADMIN_ORIGIN:-https://user.sayreason.com}
+      SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+      SAYREASON_ADMIN_ORIGIN: ${SAYREASON_ADMIN_ORIGIN:-}
       SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
+      SAYREASON_ADMIN_JWKS_URL: ${SAYREASON_ADMIN_JWKS_URL:-}
       SAYREASON_ADMIN_ISSUER: ${SAYREASON_ADMIN_ISSUER:-}
       PEER_HUB_HOST: ${PEER_HUB_HOST:-0.0.0.0}
       PEER_HUB_PORT: ${PEER_HUB_PORT:-4298}
       PEER_HUB_DATA_DIR: ${PEER_HUB_DATA_DIR:-/data}
-      PEER_HUB_DB: ${PEER_HUB_DB:-/data/peer-hub.sqlite}
+      PEER_HUB_DB: ${PEER_HUB_DB:-}
       PEER_HUB_BASE_PATH: ${PEER_HUB_BASE_PATH:-}
       PEER_HUB_PUBLIC_BASE_PATH: ${PEER_HUB_PUBLIC_BASE_PATH:-}
       PEER_HUB_PUBLIC_ORIGIN: ${PEER_HUB_PUBLIC_ORIGIN:-https://peer.sayreason.com}
@@ -124,13 +128,16 @@ services:
       PEER_HUB_OIDC_CLIENT_SECRET: ${PEER_HUB_OIDC_CLIENT_SECRET:-}
       PEER_HUB_OIDC_REDIRECT_URI: ${PEER_HUB_OIDC_REDIRECT_URI:-}
       PEER_HUB_OIDC_ISSUER: ${PEER_HUB_OIDC_ISSUER:-}
-      PEER_HUB_JWKS_URL: ${PEER_HUB_JWKS_URL:-${SAYREASON_JWKS_URL:-}}
+      PEER_HUB_JWKS_URL: ${PEER_HUB_JWKS_URL:-}
       PEER_HUB_LEGACY_URL_TOKEN: ${PEER_HUB_LEGACY_URL_TOKEN:-0}
       PEER_HUB_VERIFY_TTL_HOURS: ${PEER_HUB_VERIFY_TTL_HOURS:-168}
       PEER_HUB_ALLOW_TEST_IDENTITY: ${PEER_HUB_ALLOW_TEST_IDENTITY:-0}
     volumes:
+      # Named volume inherits UID 10001 ownership from the image; if switching to a host bind mount
+      # (e.g. `./data:/data`), run `chown -R 10001:10001 ./data` on the host first.
       - peer_hub_data:/data
-      # Form C (private CA): uncomment to trust an internal enterprise root CA
+      # Form C (private CA): uncomment below AND set `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/corp-ca.crt`
+      # in `.env` (required for Bun/BoringSSL to trust custom enterprise root CAs).
       # - ./certs/corp-ca.crt:/etc/ssl/certs/corp-ca.crt:ro
     healthcheck:
       test:
@@ -181,6 +188,10 @@ services:
       <<: *relay-environment
       RELAY_LISTEN_ADDR: ":${RELAY_PORT:-7401}"
       RELAY_NODE_ID: sayreason-relay-1
+    depends_on:
+      sayreason-redis:
+        condition: service_healthy
+        required: false
     # Form C (private CA): uncomment to trust an internal enterprise root CA
     # volumes:
     #   - ./certs/corp-ca.crt:/etc/ssl/certs/corp-ca.crt:ro
@@ -232,6 +243,9 @@ services:
     depends_on:
       sayreason-redis:
         condition: service_healthy
+    # Form C (private CA): uncomment to trust an internal enterprise root CA
+    # volumes:
+    #   - ./certs/corp-ca.crt:/etc/ssl/certs/corp-ca.crt:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:${RELAY_2_PORT:-7402}/readyz"]
       interval: 15s
@@ -251,6 +265,7 @@ services:
     image: ${REDIS_IMAGE:-redis:7-alpine}
     container_name: sayreason-redis
     restart: unless-stopped
+    user: "redis"
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
     security_opt:
       - no-new-privileges:true
@@ -303,8 +318,8 @@ services:
   #     - "${KNOWLEDGE_HUB_BIND_IP:-127.0.0.1}:${KNOWLEDGE_HUB_HOST_PORT:-8080}:8080"
   #   environment:
   #     SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
-  #     SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-https://user.sayreason.com}
-  #     SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-https://user.sayreason.com/.well-known/jwks.json}
+  #     SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+  #     SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
   #   networks:
   #     - sayreason_net
   #
@@ -320,8 +335,8 @@ services:
   #     - "${SUPERAGENT_BIND_IP:-127.0.0.1}:${SUPERAGENT_HOST_PORT:-8090}:8090"
   #   environment:
   #     SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
-  #     SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-https://user.sayreason.com}
-  #     SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-https://user.sayreason.com/.well-known/jwks.json}
+  #     SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+  #     SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
   #     SAYREASON_PORTAL_PEER_HUB_URL: ${SAYREASON_PORTAL_PEER_HUB_URL:-https://peer.sayreason.com}
   #     SAYREASON_PORTAL_KNOWLEDGE_HUB_URL: ${SAYREASON_PORTAL_KNOWLEDGE_HUB_URL:-https://kb.sayreason.com}
   #   networks:
