@@ -51,6 +51,7 @@ type VerifiedIdentity struct {
 	Name           string
 	DeviceID       string
 	AuthGeneration int
+	IssuedAtSec    int64
 }
 
 type AdminRejectedError struct {

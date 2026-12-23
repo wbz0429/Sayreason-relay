@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ type Dependencies struct {
 	Signer      *auth.Signer
 	Revocations *auth.RevocationStore
 	Guard       *auth.AdminGuard
+	JWKS        *auth.JWKSVerifier // optional in legacy_guard, required for hybrid/jwks_only & backchannel-logout
 	Broker      broker.Broker
 	Hub         *hub.Hub
 	Presigner   *media.Presigner // nil when media offload is unconfigured
@@ -43,6 +45,7 @@ type Server struct {
 	signer      *auth.Signer
 	revocations *auth.RevocationStore
 	guard       *auth.AdminGuard
+	jwks        *auth.JWKSVerifier
 	broker      broker.Broker
 	hub         *hub.Hub
 	presigner   *media.Presigner
@@ -58,13 +61,22 @@ func New(deps Dependencies) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	revocations := deps.Revocations
+	if revocations == nil {
+		revocations = auth.NewRevocationStore(deps.Config.TicketTTL+deps.Config.TicketGraceWindow, nil)
+	}
+	brk := deps.Broker
+	if brk == nil {
+		brk = broker.NewMemoryBroker(deps.Config.NodeID)
+	}
 
 	s := &Server{
 		cfg:         deps.Config,
 		signer:      deps.Signer,
-		revocations: deps.Revocations,
+		revocations: revocations,
 		guard:       deps.Guard,
-		broker:      deps.Broker,
+		jwks:        deps.JWKS,
+		broker:      brk,
 		hub:         deps.Hub,
 		presigner:   deps.Presigner,
 		log:         logger,
@@ -84,10 +96,12 @@ func New(deps Dependencies) *Server {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("POST /v1/ticket", s.handleTicket)
+	s.mux.HandleFunc("POST /v1/session", s.handleTicket)
 	s.mux.HandleFunc("GET /v1/hosts", s.handleHosts)
 	s.mux.HandleFunc("GET /api/v1/employee/assistant-relay/status", s.handleHosts)
 	s.mux.HandleFunc("GET /v1/ws", s.handleWS)
 	s.mux.HandleFunc("POST /internal/revoke", s.handleInternalRevoke)
+	s.mux.HandleFunc("POST /v1/auth/backchannel-logout", s.handleBackchannelLogout)
 	s.mux.HandleFunc("POST /v1/media/presign-put", s.handleMediaPresignPut)
 	s.mux.HandleFunc("POST /v1/media/presign-get", s.handleMediaPresignGet)
 
@@ -150,9 +164,17 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	features := []string{"strategy-a", "org-isolation"}
+	if s.jwks != nil {
+		features = append(features, "jwks-sso", "backchannel-logout")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":     true,
-		"status": "alive",
+		"ok":       true,
+		"status":   "alive",
+		"service":  s.cfg.ServiceName(),
+		"brand":    s.cfg.Brand,
+		"authMode": s.effectiveAuthMode(),
+		"features": features,
 	})
 }
 
@@ -166,16 +188,28 @@ func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	}
 	hosts, mobiles := s.hub.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"status":  "ready",
-		"hosts":   hosts,
-		"mobiles": mobiles,
+		"ok":       true,
+		"status":   "ready",
+		"service":  s.cfg.ServiceName(),
+		"brand":    s.cfg.Brand,
+		"authMode": s.effectiveAuthMode(),
+		"hosts":    hosts,
+		"mobiles":  mobiles,
 	})
 }
 
+func (s *Server) effectiveAuthMode() string {
+	if s.cfg.AuthMode == "" {
+		return config.AuthModeLegacyGuard
+	}
+	return s.cfg.AuthMode
+}
+
 type ticketRequest struct {
-	Role  string      `json:"role"`
-	Proof *auth.Proof `json:"proof,omitempty"`
+	Role           string      `json:"role"`
+	ClientKind     string      `json:"clientKind,omitempty"`
+	ExistingTicket string      `json:"existingTicket,omitempty"`
+	Proof          *auth.Proof `json:"proof,omitempty"`
 }
 
 type ticketUserInfo struct {
@@ -200,32 +234,144 @@ type ticketResponse struct {
 	Limits     ticketLimits   `json:"limits"`
 }
 
+func normalizeTicketRole(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "host":
+		return "host", true
+	case "mobile", "client":
+		return "mobile", true
+	default:
+		return "", false
+	}
+}
+
 func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	var req ticketRequest
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "Invalid JSON request body")
 		return
 	}
-	req.Role = strings.TrimSpace(req.Role)
-	if req.Role != "host" && req.Role != "mobile" {
-		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "role must be 'host' or 'mobile'")
+	role, ok := normalizeTicketRole(req.Role)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "role must be 'host', 'mobile', or 'client'")
 		return
 	}
+	req.Role = role
 
-	// Check optional existing relay_ticket for grace renewal during Admin outage.
+	bearerToken, hasBearer := extractBearer(r)
+
+	// Check optional existing relay_ticket (either in body.existingTicket or Authorization Bearer when it is a Relay ticket)
+	// for grace renewal during Admin / JWKS outage.
 	var graceClaims *auth.TicketClaims
-	if existingToken, ok := extractBearer(r); ok {
-		if claims, err := s.signer.VerifyWithGrace(existingToken, s.cfg.TicketGraceWindow); err == nil {
+	graceCandidate := strings.TrimSpace(req.ExistingTicket)
+	if graceCandidate == "" && hasBearer && auth.IsRelayTicket(bearerToken) {
+		graceCandidate = bearerToken
+	}
+	if graceCandidate != "" {
+		if claims, err := s.signer.VerifyWithGrace(graceCandidate, s.cfg.TicketGraceWindow); err == nil {
 			if claims.Role == req.Role && !s.revocations.IsRevoked(claims) {
 				graceClaims = claims
 			}
 		}
 	}
 
+	authMode := s.effectiveAuthMode()
+
+	// Phase B: Admin EdDSA JWT offline verification (jwks_only and hybrid modes).
+	if authMode == config.AuthModeJWKSOnly || authMode == config.AuthModeHybrid {
+		var adminJWT string
+		if hasBearer && !auth.IsRelayTicket(bearerToken) {
+			adminJWT = bearerToken
+		} else if req.Proof != nil && strings.TrimSpace(req.Proof.Token) != "" {
+			tok := strings.TrimSpace(req.Proof.Token)
+			if authMode == config.AuthModeJWKSOnly || auth.LooksLikeEdDSAJWT(tok) {
+				adminJWT = tok
+			}
+		}
+
+		// Bounded grace-only renewal (no fresh Admin credential provided during Admin/IdP outage):
+		// Engine's attemptGraceRenewal() sends POST /v1/ticket with Bearer <existingTicket> and {role}.
+		hasProofToken := req.Proof != nil && strings.TrimSpace(req.Proof.Token) != ""
+		if adminJWT == "" && !hasProofToken && graceClaims != nil {
+			s.writeGraceRenewalTicket(w, r, *graceClaims)
+			return
+		}
+
+		if adminJWT != "" || authMode == config.AuthModeJWKSOnly {
+			if adminJWT == "" {
+				writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing Admin service JWT")
+				return
+			}
+			if s.jwks == nil {
+				if graceClaims != nil {
+					s.writeGraceRenewalTicket(w, r, *graceClaims)
+					return
+				}
+				writeError(w, http.StatusServiceUnavailable, "JWKS_UNCONFIGURED", "Admin JWKS verifier is not configured")
+				return
+			}
+			identity, err := s.jwks.VerifyServiceToken(r.Context(), adminJWT, req.Role, req.ClientKind)
+			if err != nil {
+				switch {
+				case errors.Is(err, auth.ErrAssistantRelayForbidden):
+					writeError(w, http.StatusForbidden, "ASSISTANT_RELAY_FORBIDDEN", "当前账号暂未开通数字员工移动端直连通道")
+					return
+				case errors.Is(err, auth.ErrJWTScopeDenied):
+					writeError(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", "Service token lacks required assistant relay scope")
+					return
+				case errors.Is(err, auth.ErrJWKSUnavailable):
+					if graceClaims != nil {
+						s.writeGraceRenewalTicket(w, r, *graceClaims)
+						return
+					}
+					w.Header().Set("Retry-After", "5")
+					writeError(w, http.StatusServiceUnavailable, "ADMIN_UNAVAILABLE", "Admin JWKS temporarily unavailable, please retry")
+					return
+				case errors.Is(err, auth.ErrJWTExpired):
+					writeError(w, http.StatusUnauthorized, "TOKEN_EXPIRED", "Admin service token expired")
+					return
+				default:
+					// Never fall through to AdminGuard for a rejected EdDSA Admin JWT (prevents QPS exhaustion).
+					writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid Admin service token")
+					return
+				}
+			}
+			// Pass identity.IssuedAtSec verbatim (0 when Admin JWT omitted iat) so missing iat
+			// fails closed against active timestamp-scoped revocations, and stamp AuthIAT in
+			// Admin's clock domain so Relay clock skew or delayed webhooks cannot bypass logout.
+			if s.revocations.MatchesWithOrgAt(identity.OrgID, identity.UserID, identity.DeviceID, identity.AuthGeneration, identity.IssuedAtSec) {
+				writeError(w, http.StatusUnauthorized, "TOKEN_REVOKED", "Session has been revoked")
+				return
+			}
+			claims := auth.TicketClaims{
+				Sub:     identity.UserID,
+				Emp:     identity.EmployeeID,
+				Org:     identity.OrgID,
+				Dev:     identity.DeviceID,
+				Role:    req.Role,
+				AG:      identity.AuthGeneration,
+				Name:    identity.Name,
+				AuthIAT: identity.IssuedAtSec,
+			}
+			s.writeMintedTicket(w, r, claims, s.cfg.TicketTTL)
+			return
+		}
+	}
+
+	// Phase A (legacy_guard) or hybrid fallback: Admin-Guard proxy verification.
+	if s.guard == nil {
+		if graceClaims != nil {
+			s.writeGraceRenewalTicket(w, r, *graceClaims)
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, "ADMIN_UNAVAILABLE", "Identity guard is not configured")
+		return
+	}
+
 	// Fast path when circuit breaker is open: do not touch Admin at all.
 	if open, retrySec := s.guard.CircuitRetryAfter(); open {
 		if graceClaims != nil {
-			s.writeMintedTicket(w, r, *graceClaims, s.cfg.GraceRenewalTTL)
+			s.writeGraceRenewalTicket(w, r, *graceClaims)
 			return
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
@@ -251,7 +397,7 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		}
 		if errors.Is(err, auth.ErrCircuitOpen) || errors.Is(err, auth.ErrAdminUnavailable) {
 			if graceClaims != nil {
-				s.writeMintedTicket(w, r, *graceClaims, s.cfg.GraceRenewalTTL)
+				s.writeGraceRenewalTicket(w, r, *graceClaims)
 				return
 			}
 			_, retrySec := s.guard.CircuitRetryAfter()
@@ -263,6 +409,12 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusBadGateway, "ADMIN_BAD_RESPONSE", "Invalid response from identity service")
+		return
+	}
+
+	// AdminGuard just verified a fresh session via /me: evaluate timestamp-scoped revocations against now.
+	if s.revocations.MatchesWithOrgAt(identity.OrgID, identity.UserID, identity.DeviceID, identity.AuthGeneration, s.signer.Now().Unix()) {
+		writeError(w, http.StatusUnauthorized, "TOKEN_REVOKED", "Session has been revoked")
 		return
 	}
 
@@ -278,6 +430,35 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	s.writeMintedTicket(w, r, claims, s.cfg.TicketTTL)
 }
 
+// writeGraceRenewalTicket mints a bounded grace-renewal ticket capped by GraceUntil so clients
+// cannot infinitely chain 30m -> 30m renewals without re-authenticating at Admin.
+func (s *Server) writeGraceRenewalTicket(w http.ResponseWriter, r *http.Request, claims auth.TicketClaims) {
+	nowSec := s.signer.Now().Unix()
+	capSec := claims.GraceUntil
+	if capSec <= 0 {
+		graceWin := int64(s.cfg.TicketGraceWindow / time.Second)
+		if graceWin < int64(s.cfg.GraceRenewalTTL/time.Second) {
+			graceWin = int64(s.cfg.GraceRenewalTTL / time.Second)
+		}
+		capSec = claims.EXP + graceWin
+	}
+	remSec := capSec - nowSec
+	if remSec <= 0 {
+		writeError(w, http.StatusUnauthorized, "TOKEN_EXPIRED", "Grace renewal window exhausted; please re-authenticate")
+		return
+	}
+	ttl := s.cfg.GraceRenewalTTL
+	if maxTTL := time.Duration(remSec) * time.Second; ttl > maxTTL {
+		ttl = maxTTL
+	}
+	// Preserve original upstream auth timestamp so grace renewal can never advance EffectiveAuthIAT() past a logout.
+	if claims.AuthIAT <= 0 && claims.IAT > 0 {
+		claims.AuthIAT = claims.IAT
+	}
+	claims.GraceUntil = capSec
+	s.writeMintedTicket(w, r, claims, ttl)
+}
+
 func (s *Server) writeMintedTicket(w http.ResponseWriter, r *http.Request, claims auth.TicketClaims, ttl time.Duration) {
 	claims.JTI = "" // ensure fresh JTI on every issuance / renewal
 	token, expiresAt, renewAfter, err := s.signer.Sign(claims, ttl)
@@ -290,7 +471,7 @@ func (s *Server) writeMintedTicket(w http.ResponseWriter, r *http.Request, claim
 		Ticket:     token,
 		ExpiresAt:  expiresAt,
 		RenewAfter: renewAfter,
-		ShardKey:   s.signer.ShardKey(claims.Sub),
+		ShardKey:   s.signer.ShardKeyForScope(claims.Org, claims.Sub),
 		WSURL:      s.resolveWSURL(r),
 		User: ticketUserInfo{
 			ID:         claims.Sub,
@@ -333,7 +514,11 @@ func (s *Server) resolveWSURL(r *http.Request) string {
 		host = r.Host
 	}
 	if host == "" {
-		host = "relay.dfcode.cn"
+		if s.cfg.Brand == config.BrandSayreason {
+			host = "relay.sayreason.ai"
+		} else {
+			host = "relay.dfcode.cn"
+		}
 		scheme = "wss"
 	}
 	return scheme + "://" + host + "/v1/ws"
@@ -344,7 +529,7 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	status := s.hub.StatusForUser(r.Context(), claims.Sub)
+	status := s.hub.StatusForScope(r.Context(), claims.Org, claims.Sub)
 	writeJSON(w, http.StatusOK, status)
 }
 
@@ -355,9 +540,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	role := strings.TrimSpace(r.URL.Query().Get("role"))
-	if role != "host" && role != "mobile" {
-		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "缺少有效的 role 参数（host/mobile）")
+	role, ok := normalizeTicketRole(r.URL.Query().Get("role"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "缺少有效的 role 参数（host/mobile/client）")
 		return
 	}
 
@@ -371,7 +556,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hostID := strings.TrimSpace(r.URL.Query().Get("hostId"))
-	resolution, upgErr := s.hub.CanAcceptUpgrade(r.Context(), role, hostID, claims.Sub)
+	resolution, upgErr := s.hub.CanAcceptUpgradeForScope(r.Context(), role, hostID, claims.Org, claims.Sub)
 	if upgErr != nil {
 		writeError(w, upgErr.Status, upgErr.Code, upgErr.Message)
 		return
@@ -385,10 +570,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	s.hub.Attach(conn, hub.PeerIdentity{
 		Role:           role,
+		OrgID:          claims.Org,
 		UserID:         claims.Sub,
 		EmployeeID:     claims.Emp,
 		DeviceID:       claims.Dev,
 		AuthGeneration: claims.AG,
+		IssuedAtSec:    claims.EffectiveAuthIAT(),
 		HostID:         resolution.HostID,
 		PeerID:         resolution.PeerID,
 		HostNodeID:     resolution.HostNodeID,
@@ -397,6 +584,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 type internalRevokeRequest struct {
+	OrgID             string `json:"orgId,omitempty"`
 	UserID            string `json:"userId"`
 	DeviceID          string `json:"deviceId,omitempty"`
 	MinAuthGeneration *int   `json:"minAuthGeneration,omitempty"`
@@ -435,6 +623,7 @@ func (s *Server) handleInternalRevoke(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "Invalid JSON body")
 		return
 	}
+	req.OrgID = strings.TrimSpace(req.OrgID)
 	req.UserID = strings.TrimSpace(req.UserID)
 	req.DeviceID = strings.TrimSpace(req.DeviceID)
 	if req.UserID == "" {
@@ -442,12 +631,16 @@ func (s *Server) handleInternalRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.revocations.Revoke(req.UserID, req.DeviceID, req.MinAuthGeneration)
+	now := s.signer.Now()
+	revokedAtSec := now.Unix()
+	s.revocations.RevokeWithOrgAt(req.OrgID, req.UserID, req.DeviceID, req.MinAuthGeneration, revokedAtSec)
 	ev := broker.RevocationEvent{
+		OrgID:             req.OrgID,
 		UserID:            req.UserID,
 		DeviceID:          req.DeviceID,
 		MinAuthGeneration: req.MinAuthGeneration,
-		RevokedAtMs:       s.signer.Now().UnixMilli(),
+		RevokedAtSec:      revokedAtSec,
+		RevokedAtMs:       now.UnixMilli(),
 	}
 	closedCount := s.hub.RevokeLocal(ev)
 	if err := s.broker.PublishRevocation(r.Context(), ev); err != nil {
@@ -458,6 +651,125 @@ func (s *Server) handleInternalRevoke(w http.ResponseWriter, r *http.Request) {
 		"ok":                true,
 		"closedConnections": closedCount,
 	})
+}
+
+func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.jwks == nil {
+		writeError(w, http.StatusServiceUnavailable, "JWKS_UNCONFIGURED", "Admin JWKS verifier is not configured")
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes+1))
+	if err != nil || len(rawBody) == 0 || len(rawBody) > maxJSONBodyBytes {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "Invalid logout request body")
+		return
+	}
+
+	var logoutToken string
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.Contains(ct, "application/x-www-form-urlencoded") {
+		vals, err := url.ParseQuery(string(rawBody))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "Invalid form-encoded body")
+			return
+		}
+		logoutToken = strings.TrimSpace(vals.Get("logout_token"))
+	} else {
+		var body struct {
+			LogoutToken      string `json:"logout_token"`
+			LogoutTokenCamel string `json:"logoutToken"`
+		}
+		if err := json.Unmarshal(rawBody, &body); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "Invalid JSON body")
+			return
+		}
+		logoutToken = strings.TrimSpace(body.LogoutToken)
+		if logoutToken == "" {
+			logoutToken = strings.TrimSpace(body.LogoutTokenCamel)
+		}
+	}
+	if logoutToken == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "logout_token is required")
+		return
+	}
+
+	claims, err := s.jwks.VerifyLogoutToken(r.Context(), logoutToken)
+	if err != nil {
+		if errors.Is(err, auth.ErrJWKSUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "ADMIN_UNAVAILABLE", "Admin JWKS temporarily unavailable")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "INVALID_LOGOUT_TOKEN", "Invalid back-channel logout token")
+		return
+	}
+
+	mode := "account"
+	if claims.RevokedDeviceID != "" {
+		mode = "device"
+	}
+
+	// Replay cache: duplicate Admin webhook retries are idempotent no-ops.
+	if !s.revocations.ClaimLogoutJTI(claims.JTI, 10*time.Minute) {
+		resp := map[string]any{
+			"ok":         true,
+			"idempotent": true,
+			"mode":       mode,
+			"userId":     claims.Sub,
+			"orgId":      claims.OrgID,
+		}
+		if claims.RevokedDeviceID != "" {
+			resp["deviceId"] = claims.RevokedDeviceID
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	var minAG *int
+	if claims.RevokedDeviceID == "" {
+		minAG = claims.AuthGen
+	}
+	revokedAtSec := claims.IAT
+	if !s.revocations.RevokeWithOrgAt(claims.OrgID, claims.Sub, claims.RevokedDeviceID, minAG, revokedAtSec) {
+		resp := map[string]any{
+			"ok":         true,
+			"idempotent": true,
+			"mode":       mode,
+			"userId":     claims.Sub,
+			"orgId":      claims.OrgID,
+		}
+		if claims.RevokedDeviceID != "" {
+			resp["deviceId"] = claims.RevokedDeviceID
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	ev := broker.RevocationEvent{
+		OrgID:             claims.OrgID,
+		UserID:            claims.Sub,
+		DeviceID:          claims.RevokedDeviceID,
+		MinAuthGeneration: minAG,
+		RevokedAtSec:      revokedAtSec,
+		RevokedAtMs:       s.signer.Now().UnixMilli(),
+	}
+	closedCount := s.hub.RevokeLocal(ev)
+	if err := s.broker.PublishRevocation(r.Context(), ev); err != nil {
+		s.log.Warn("failed to publish backchannel logout revocation to broker", "userId", claims.Sub, "err", err)
+	}
+
+	resp := map[string]any{
+		"ok":                true,
+		"mode":              mode,
+		"userId":            claims.Sub,
+		"orgId":             claims.OrgID,
+		"closedConnections": closedCount,
+	}
+	if claims.RevokedDeviceID != "" {
+		resp["deviceId"] = claims.RevokedDeviceID
+	}
+	if minAG != nil {
+		resp["minAuthGeneration"] = *minAG
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleMediaPresignPut(w http.ResponseWriter, r *http.Request) {
@@ -474,7 +786,7 @@ func (s *Server) handleMediaPresignPut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "Invalid JSON request body")
 		return
 	}
-	resp, err := s.presigner.PresignPut(claims.Sub, req)
+	resp, err := s.presigner.PresignPutForScope(claims.Org, claims.Sub, req)
 	if err != nil {
 		switch {
 		case errors.Is(err, media.ErrMediaTooLarge):
@@ -507,7 +819,7 @@ func (s *Server) handleMediaPresignGet(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMS", "Invalid JSON request body")
 		return
 	}
-	resp, err := s.presigner.PresignGet(claims.Sub, req.Key)
+	resp, err := s.presigner.PresignGetForScope(claims.Org, claims.Sub, req.Key)
 	if err != nil {
 		if errors.Is(err, media.ErrKeyForbidden) {
 			writeError(w, http.StatusForbidden, "MEDIA_KEY_FORBIDDEN", "Access to target media key is forbidden")

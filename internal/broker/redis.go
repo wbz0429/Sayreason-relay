@@ -21,6 +21,7 @@ const (
 	redisNodeChanPrefix   = "relay:node:"
 	redisBroadcastChannel = "relay:broadcast"
 	redisRevokeChannel    = "relay:revocations"
+	redisSSOLogoutChannel = "sso:logout"
 	redisHostTTLSeconds   = 90
 	redisHeartbeatPeriod  = 30 * time.Second
 	redisCmdTimeout       = 5 * time.Second
@@ -238,6 +239,7 @@ func (r *RedisBroker) PublishBroadcast(ctx context.Context, ev RelayEvent) error
 }
 
 func (r *RedisBroker) PublishRevocation(ctx context.Context, ev RevocationEvent) error {
+	ev.FromNode = r.nodeID
 	b, err := json.Marshal(ev)
 	if err != nil {
 		return err
@@ -299,7 +301,7 @@ func (r *RedisBroker) dialAndSubscribe(ctx context.Context) (net.Conn, *bufio.Re
 		return nil, nil, err
 	}
 	nodeChan := redisNodeChanPrefix + r.nodeID
-	if err := writeRESPCommand(wr, "SUBSCRIBE", nodeChan, redisBroadcastChannel, redisRevokeChannel); err != nil {
+	if err := writeRESPCommand(wr, "SUBSCRIBE", nodeChan, redisBroadcastChannel, redisRevokeChannel, redisSSOLogoutChannel); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
@@ -307,9 +309,9 @@ func (r *RedisBroker) dialAndSubscribe(ctx context.Context) (net.Conn, *bufio.Re
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	// Read the 3 subscribe confirmations.
+	// Read the 4 subscribe confirmations.
 	_ = conn.SetReadDeadline(time.Now().Add(redisCmdTimeout))
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		if _, err := readRESPValue(rd); err != nil {
 			_ = conn.Close()
 			return nil, nil, err
@@ -379,13 +381,76 @@ func (r *RedisBroker) subscribeLoop(ctx context.Context, conn net.Conn, rd *bufi
 		payload, _ := arr[2].(string)
 
 		switch channel {
-		case redisRevokeChannel:
+		case redisRevokeChannel, redisSSOLogoutChannel:
 			if onRevocation == nil {
 				continue
 			}
-			var ev RevocationEvent
-			if err := json.Unmarshal([]byte(payload), &ev); err == nil {
-				onRevocation(ev)
+			var raw struct {
+				FromNode          string `json:"fromNode"`
+				OrgID             string `json:"orgId"`
+				OrgIDSnake        string `json:"org_id"`
+				UserID            string `json:"userId"`
+				Sub               string `json:"sub"`
+				DeviceID          string `json:"deviceId"`
+				RevokedDeviceID   string `json:"revoked_device_id"`
+				RevokedDeviceCam  string `json:"revokedDeviceId"`
+				MinAuthGeneration *int   `json:"minAuthGeneration"`
+				AuthGen           *int   `json:"auth_gen"`
+				AuthGenerationCam *int   `json:"authGeneration"`
+				RevokedAtSec      int64  `json:"revokedAtSec"`
+				IAT               int64  `json:"iat"`
+				RevokedAtMs       int64  `json:"revokedAtMs"`
+			}
+			if err := json.Unmarshal([]byte(payload), &raw); err == nil {
+				if raw.FromNode != "" && raw.FromNode == r.nodeID {
+					continue
+				}
+				uid := strings.TrimSpace(raw.UserID)
+				if uid == "" {
+					uid = strings.TrimSpace(raw.Sub)
+				}
+				if uid == "" {
+					continue
+				}
+				orgID := strings.TrimSpace(raw.OrgID)
+				if orgID == "" {
+					orgID = strings.TrimSpace(raw.OrgIDSnake)
+				}
+				devID := strings.TrimSpace(raw.DeviceID)
+				if devID == "" {
+					devID = strings.TrimSpace(raw.RevokedDeviceID)
+				}
+				if devID == "" {
+					devID = strings.TrimSpace(raw.RevokedDeviceCam)
+				}
+				minAG := raw.MinAuthGeneration
+				if minAG == nil {
+					minAG = raw.AuthGen
+				}
+				if minAG == nil {
+					minAG = raw.AuthGenerationCam
+				}
+				// Single-device revocations must never be gated by auth_gen < minAG;
+				// ignore non-positive auth_gen so auth_gen=0 can never silently no-op.
+				if devID != "" || (minAG != nil && *minAG <= 0) {
+					minAG = nil
+				}
+				revokedAtSec := raw.RevokedAtSec
+				if revokedAtSec == 0 {
+					revokedAtSec = raw.IAT
+				}
+				if revokedAtSec == 0 && raw.RevokedAtMs > 0 {
+					revokedAtSec = raw.RevokedAtMs / 1000
+				}
+				onRevocation(RevocationEvent{
+					FromNode:          raw.FromNode,
+					OrgID:             orgID,
+					UserID:            uid,
+					DeviceID:          devID,
+					MinAuthGeneration: minAG,
+					RevokedAtSec:      revokedAtSec,
+					RevokedAtMs:       raw.RevokedAtMs,
+				})
 			}
 		case redisBroadcastChannel, redisNodeChanPrefix + r.nodeID:
 			if onEvent == nil {
