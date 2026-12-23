@@ -1,0 +1,353 @@
+# ==============================================================================
+# Sayreason Unified Stack — One-Command Docker Compose Template
+# ==============================================================================
+# Spins up BOTH `sayreason-peer-hub` (:4298) and `sayreason-relay` (:7401)
+# together with production security hardening, non-root execution (UID 10001),
+# healthchecks, and optional HA/Redis profiles.
+#
+# Quick Start (Single-Node — Form C / Staging):
+#   cp deploy/.env.example .env
+#   # Generate secrets & update domains in .env
+#   docker compose -f deploy/docker-compose.sayreason.yml --env-file .env up -d
+#
+# High-Availability Dual-Relay + Redis (Form B Multi-Tenant Cluster):
+#   # Set REDIS_URL=redis://sayreason-redis:6379/0 in .env, then:
+#   docker compose -f deploy/docker-compose.sayreason.yml --env-file .env --profile ha up -d
+#
+# Local Source Build (requires sibling checkout of Sayreason-peer-hub):
+#   docker compose -f deploy/docker-compose.sayreason.yml --env-file .env up -d --build
+#
+# Full deployment guide (Form B, Form C, Nginx TLS, SQLite backup, zero-downtime
+# upgrades, and reserved Admin/Knowledge Hub/SuperAgent slots):
+#   deploy/README-sayreason-deploy.md
+# ==============================================================================
+
+name: sayreason
+
+x-common-logging: &common-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+x-relay-environment: &relay-environment
+  TZ: ${TZ:-Asia/Shanghai}
+  SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
+  SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+  SAYREASON_ADMIN_ORIGIN: ${SAYREASON_ADMIN_ORIGIN:-}
+  RELAY_ADMIN_JWKS_URL: ${RELAY_ADMIN_JWKS_URL:-}
+  SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
+  SAYREASON_ADMIN_JWKS_URL: ${SAYREASON_ADMIN_JWKS_URL:-}
+  RELAY_ADMIN_ISSUER: ${RELAY_ADMIN_ISSUER:-}
+  SAYREASON_ADMIN_ISSUER: ${SAYREASON_ADMIN_ISSUER:-}
+  RELAY_AUTH_MODE: ${RELAY_AUTH_MODE:-hybrid}
+  RELAY_ADMIN_AUDIENCE: ${RELAY_ADMIN_AUDIENCE:-assistant-relay}
+  RELAY_JWKS_REFRESH_SECONDS: ${RELAY_JWKS_REFRESH_SECONDS:-300}
+  RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
+  RELAY_PUBLIC_WS_URL: ${RELAY_PUBLIC_WS_URL:-wss://relay.sayreason.com/v1/ws}
+  RELAY_PUBLIC_BASE_URL: ${RELAY_PUBLIC_BASE_URL:-https://relay.sayreason.com}
+  RELAY_CORS_ORIGINS: ${RELAY_CORS_ORIGINS:-}
+  RELAY_ED25519_SEED_HEX: ${RELAY_ED25519_SEED_HEX:-}
+  RELAY_ED25519_PREV_PUBKEYS_HEX: ${RELAY_ED25519_PREV_PUBKEYS_HEX:-}
+  RELAY_SHARD_SECRET: ${RELAY_SHARD_SECRET:-}
+  RELAY_INTERNAL_SECRET: ${RELAY_INTERNAL_SECRET:-}
+  RELAY_TICKET_TTL_SECONDS: ${RELAY_TICKET_TTL_SECONDS:-14400}
+  RELAY_TICKET_GRACE_SECONDS: ${RELAY_TICKET_GRACE_SECONDS:-7200}
+  RELAY_GRACE_RENEWAL_SECONDS: ${RELAY_GRACE_RENEWAL_SECONDS:-1800}
+  ADMIN_MAX_QPS: ${ADMIN_MAX_QPS:-20}
+  ADMIN_MAX_CONCURRENCY: ${ADMIN_MAX_CONCURRENCY:-4}
+  ADMIN_TIMEOUT_MS: ${ADMIN_TIMEOUT_MS:-5000}
+  ADMIN_CB_THRESHOLD: ${ADMIN_CB_THRESHOLD:-3}
+  ADMIN_CB_OPEN_SECONDS: ${ADMIN_CB_OPEN_SECONDS:-15}
+  RELAY_MAX_FRAME_BYTES: ${RELAY_MAX_FRAME_BYTES:-524288}
+  RELAY_MAX_MEDIA_BYTES: ${RELAY_MAX_MEDIA_BYTES:-20971520}
+  RELAY_MAX_QUEUE_FRAMES: ${RELAY_MAX_QUEUE_FRAMES:-256}
+  RELAY_MAX_QUEUE_BYTES: ${RELAY_MAX_QUEUE_BYTES:-2097152}
+  RELAY_MAX_HOSTS_PER_USER: ${RELAY_MAX_HOSTS_PER_USER:-4}
+  RELAY_MAX_MOBILES_PER_HOST: ${RELAY_MAX_MOBILES_PER_HOST:-4}
+  RELAY_MAX_HOSTS_GLOBAL: ${RELAY_MAX_HOSTS_GLOBAL:-50000}
+  RELAY_DRAIN_PRE_DELAY_MS: ${RELAY_DRAIN_PRE_DELAY_MS:-5000}
+  RELAY_DRAIN_BATCH_SIZE: ${RELAY_DRAIN_BATCH_SIZE:-200}
+  RELAY_DRAIN_BATCH_INTERVAL_MS: ${RELAY_DRAIN_BATCH_INTERVAL_MS:-50}
+  RELAY_DRAIN_TIMEOUT_MS: ${RELAY_DRAIN_TIMEOUT_MS:-15000}
+  REDIS_URL: ${REDIS_URL:-}
+  RELAY_MEDIA_ENDPOINT: ${RELAY_MEDIA_ENDPOINT:-}
+  RELAY_MEDIA_PUBLIC_ENDPOINT: ${RELAY_MEDIA_PUBLIC_ENDPOINT:-}
+  RELAY_MEDIA_BUCKET: ${RELAY_MEDIA_BUCKET:-}
+  RELAY_MEDIA_REGION: ${RELAY_MEDIA_REGION:-us-east-1}
+  RELAY_MEDIA_ACCESS_KEY: ${RELAY_MEDIA_ACCESS_KEY:-}
+  RELAY_MEDIA_SECRET_KEY: ${RELAY_MEDIA_SECRET_KEY:-}
+  RELAY_MEDIA_FORCE_PATH_STYLE: ${RELAY_MEDIA_FORCE_PATH_STYLE:-true}
+  RELAY_MEDIA_PRESIGN_TTL_SECONDS: ${RELAY_MEDIA_PRESIGN_TTL_SECONDS:-300}
+
+services:
+  # ----------------------------------------------------------------------------
+  # Core Service 1: Sayreason Peer Hub (Cross-Session A2A Relay & Web Console)
+  # ----------------------------------------------------------------------------
+  sayreason-peer-hub:
+    image: ${PEER_HUB_IMAGE:-ghcr.io/xingyuan-shusuan/sayreason-peer-hub:latest}
+    build:
+      context: ${PEER_HUB_BUILD_CONTEXT:-../../Sayreason-peer-hub}
+      dockerfile: Dockerfile
+    container_name: sayreason-peer-hub
+    restart: unless-stopped
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 20s
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    ports:
+      - "${PEER_HUB_BIND_IP:-127.0.0.1}:${PEER_HUB_HOST_PORT:-4298}:${PEER_HUB_PORT:-4298}"
+    environment:
+      NODE_ENV: production
+      TZ: ${TZ:-Asia/Shanghai}
+      NODE_EXTRA_CA_CERTS: ${NODE_EXTRA_CA_CERTS:-}
+      SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
+      SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+      SAYREASON_ADMIN_ORIGIN: ${SAYREASON_ADMIN_ORIGIN:-}
+      SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
+      SAYREASON_ADMIN_JWKS_URL: ${SAYREASON_ADMIN_JWKS_URL:-}
+      SAYREASON_ADMIN_ISSUER: ${SAYREASON_ADMIN_ISSUER:-}
+      PEER_HUB_HOST: ${PEER_HUB_HOST:-0.0.0.0}
+      PEER_HUB_PORT: ${PEER_HUB_PORT:-4298}
+      PEER_HUB_DATA_DIR: ${PEER_HUB_DATA_DIR:-/data}
+      PEER_HUB_DB: ${PEER_HUB_DB:-}
+      PEER_HUB_BASE_PATH: ${PEER_HUB_BASE_PATH:-}
+      PEER_HUB_PUBLIC_BASE_PATH: ${PEER_HUB_PUBLIC_BASE_PATH:-}
+      PEER_HUB_PUBLIC_ORIGIN: ${PEER_HUB_PUBLIC_ORIGIN:-https://peer.sayreason.com}
+      PEER_HUB_ALLOWED_ORIGINS: ${PEER_HUB_ALLOWED_ORIGINS:-https://peer.sayreason.com}
+      PEER_HUB_TRUST_PROXY_HEADERS: ${PEER_HUB_TRUST_PROXY_HEADERS:-0}
+      PEER_HUB_OIDC_ENABLED: ${PEER_HUB_OIDC_ENABLED:-1}
+      PEER_HUB_OIDC_CLIENT_ID: ${PEER_HUB_OIDC_CLIENT_ID:-peer-hub}
+      PEER_HUB_OIDC_CLIENT_SECRET: ${PEER_HUB_OIDC_CLIENT_SECRET:-}
+      PEER_HUB_OIDC_REDIRECT_URI: ${PEER_HUB_OIDC_REDIRECT_URI:-}
+      PEER_HUB_OIDC_ISSUER: ${PEER_HUB_OIDC_ISSUER:-}
+      PEER_HUB_JWKS_URL: ${PEER_HUB_JWKS_URL:-}
+      PEER_HUB_LEGACY_URL_TOKEN: ${PEER_HUB_LEGACY_URL_TOKEN:-0}
+      PEER_HUB_VERIFY_TTL_HOURS: ${PEER_HUB_VERIFY_TTL_HOURS:-168}
+      PEER_HUB_ALLOW_TEST_IDENTITY: ${PEER_HUB_ALLOW_TEST_IDENTITY:-0}
+    volumes:
+      # Named volume inherits UID 10001 ownership from the image; if switching to a host bind mount
+      # (e.g. `./data:/data`), run `chown -R 10001:10001 ./data` on the host first.
+      - peer_hub_data:/data
+      # Form C (private CA): uncomment below AND set `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/corp-ca.crt`
+      # in `.env` (required for Bun/BoringSSL to trust custom enterprise root CAs).
+      # - ./certs/corp-ca.crt:/etc/ssl/certs/corp-ca.crt:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bun",
+          "-e",
+          "const port = process.env.PEER_HUB_PORT?.trim() || '4298'; const res = await fetch('http://127.0.0.1:' + port + '/health', { signal: AbortSignal.timeout(4000) }); const body = res.ok ? await res.json().catch(() => null) : null; process.exit(body && body.ok === true ? 0 : 1);",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *common-logging
+    networks:
+      - sayreason_net
+
+  # ----------------------------------------------------------------------------
+  # Core Service 2: Sayreason Relay (Primary WebSocket Relay, :7401)
+  # ----------------------------------------------------------------------------
+  sayreason-relay:
+    image: ${RELAY_IMAGE:-ghcr.io/xingyuan-shusuan/sayreason-relay:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${RELAY_VERSION:-dev}
+    container_name: sayreason-relay-1
+    restart: unless-stopped
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 500000
+    ports:
+      - "${RELAY_BIND_IP:-127.0.0.1}:${RELAY_HOST_PORT:-7401}:${RELAY_PORT:-7401}"
+    environment:
+      <<: *relay-environment
+      RELAY_LISTEN_ADDR: ":${RELAY_PORT:-7401}"
+      RELAY_NODE_ID: sayreason-relay-1
+    depends_on:
+      sayreason-redis:
+        condition: service_healthy
+        required: false
+    # Form C (private CA): uncomment to trust an internal enterprise root CA
+    # volumes:
+    #   - ./certs/corp-ca.crt:/etc/ssl/certs/corp-ca.crt:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:${RELAY_PORT:-7401}/readyz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *common-logging
+    networks:
+      - sayreason_net
+
+  # ----------------------------------------------------------------------------
+  # Optional HA Peer: Sayreason Relay Secondary Instance (:7402)
+  # Enable with: --profile ha (pair with Nginx consistent hash on $arg_s)
+  # ----------------------------------------------------------------------------
+  sayreason-relay-2:
+    profiles: ["ha"]
+    image: ${RELAY_IMAGE:-ghcr.io/xingyuan-shusuan/sayreason-relay:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${RELAY_VERSION:-dev}
+    container_name: sayreason-relay-2
+    restart: unless-stopped
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 500000
+    ports:
+      - "${RELAY_BIND_IP:-127.0.0.1}:${RELAY_2_HOST_PORT:-7402}:${RELAY_2_PORT:-7402}"
+    environment:
+      <<: *relay-environment
+      RELAY_LISTEN_ADDR: ":${RELAY_2_PORT:-7402}"
+      RELAY_NODE_ID: sayreason-relay-2
+    depends_on:
+      sayreason-redis:
+        condition: service_healthy
+    # Form C (private CA): uncomment to trust an internal enterprise root CA
+    # volumes:
+    #   - ./certs/corp-ca.crt:/etc/ssl/certs/corp-ca.crt:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:${RELAY_2_PORT:-7402}/readyz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *common-logging
+    networks:
+      - sayreason_net
+
+  # ----------------------------------------------------------------------------
+  # Optional Redis Broker for Multi-Node Relay Fanout & Cross-Node Revocation
+  # Enable with: --profile redis  OR  --profile ha
+  # ----------------------------------------------------------------------------
+  sayreason-redis:
+    profiles: ["redis", "ha"]
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    container_name: sayreason-redis
+    restart: unless-stopped
+    user: "redis"
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    logging: *common-logging
+    networks:
+      - sayreason_net
+
+  # ============================================================================
+  # Reserved Service Slots (Uncomment & pin image tags when co-deploying)
+  # ============================================================================
+  #
+  # --- Reserved Slot A: Sayreason Admin / Central IdP (`--profile admin`) -----
+  # Provides OIDC Authorization Server, Ed25519 JWKS (`/.well-known/jwks.json`),
+  # Portal Switcher (`/me`), and Back-Channel Logout fanout.
+  #
+  # sayreason-admin:
+  #   profiles: ["admin"]
+  #   image: ${ADMIN_IMAGE:-ghcr.io/xingyuan-shusuan/sayreason-admin:latest}
+  #   container_name: sayreason-admin
+  #   restart: unless-stopped
+  #   ports:
+  #     - "${ADMIN_BIND_IP:-127.0.0.1}:${ADMIN_HOST_PORT:-3000}:3000"
+  #   environment:
+  #     SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
+  #     SAYREASON_PORTAL_PEER_HUB_URL: ${SAYREASON_PORTAL_PEER_HUB_URL:-https://peer.sayreason.com}
+  #     SAYREASON_PORTAL_RELAY_URL: ${SAYREASON_PORTAL_RELAY_URL:-wss://relay.sayreason.com/v1/ws}
+  #     SAYREASON_PORTAL_KNOWLEDGE_HUB_URL: ${SAYREASON_PORTAL_KNOWLEDGE_HUB_URL:-https://kb.sayreason.com}
+  #     SAYREASON_PORTAL_SUPERAGENT_URL: ${SAYREASON_PORTAL_SUPERAGENT_URL:-https://agent.sayreason.com}
+  #   networks:
+  #     - sayreason_net
+  #
+  # --- Reserved Slot B: Sayreason Knowledge Hub (`--profile knowledge-hub`) ---
+  # Enterprise knowledge base & RAG indexing service authenticated via Admin JWKS.
+  #
+  # sayreason-knowledge-hub:
+  #   profiles: ["knowledge-hub"]
+  #   image: ${KNOWLEDGE_HUB_IMAGE:-ghcr.io/xingyuan-shusuan/sayreason-knowledge-hub:latest}
+  #   container_name: sayreason-knowledge-hub
+  #   restart: unless-stopped
+  #   ports:
+  #     - "${KNOWLEDGE_HUB_BIND_IP:-127.0.0.1}:${KNOWLEDGE_HUB_HOST_PORT:-8080}:8080"
+  #   environment:
+  #     SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
+  #     SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+  #     SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
+  #   networks:
+  #     - sayreason_net
+  #
+  # --- Reserved Slot C: Sayreason SuperAgent (`--profile superagent`) ---------
+  # Orchestrated autonomous agent runtime connecting to Peer Hub & Knowledge Hub.
+  #
+  # sayreason-superagent:
+  #   profiles: ["superagent"]
+  #   image: ${SUPERAGENT_IMAGE:-ghcr.io/xingyuan-shusuan/sayreason-superagent:latest}
+  #   container_name: sayreason-superagent
+  #   restart: unless-stopped
+  #   ports:
+  #     - "${SUPERAGENT_BIND_IP:-127.0.0.1}:${SUPERAGENT_HOST_PORT:-8090}:8090"
+  #   environment:
+  #     SAYREASON_BRAND: ${SAYREASON_BRAND:-sayreason}
+  #     SAYREASON_IDP_ORIGIN: ${SAYREASON_IDP_ORIGIN:-}
+  #     SAYREASON_JWKS_URL: ${SAYREASON_JWKS_URL:-}
+  #     SAYREASON_PORTAL_PEER_HUB_URL: ${SAYREASON_PORTAL_PEER_HUB_URL:-https://peer.sayreason.com}
+  #     SAYREASON_PORTAL_KNOWLEDGE_HUB_URL: ${SAYREASON_PORTAL_KNOWLEDGE_HUB_URL:-https://kb.sayreason.com}
+  #   networks:
+  #     - sayreason_net
+
+volumes:
+  peer_hub_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  sayreason_net:
+    driver: bridge
