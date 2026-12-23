@@ -1,6 +1,9 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -57,4 +60,93 @@ func TestConfigValidation(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error for tiny MaxFrameBytes")
 	}
+}
+
+func TestSayreasonUnifiedEnvFallbacks(t *testing.T) {
+	t.Setenv("SAYREASON_BRAND", "sayreason")
+	t.Setenv("RELAY_AUTH_MODE", "jwks_only")
+	t.Setenv("SAYREASON_IDP_ORIGIN", "")
+	t.Setenv("SAYREASON_ADMIN_ORIGIN", "https://idp.corp.example.com/")
+	t.Setenv("ADMIN_BASE_URL", "https://legacy.example.com")
+	t.Setenv("RELAY_ADMIN_JWKS_URL", "")
+	t.Setenv("SAYREASON_ADMIN_JWKS_URL", "")
+	t.Setenv("SAYREASON_JWKS_URL", "https://idp.corp.example.com/.well-known/jwks.json")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv failed: %v", err)
+	}
+	if cfg.Brand != BrandSayreason || cfg.ServiceName() != "sayreason-relay" {
+		t.Fatalf("unexpected brand/service: %s / %s", cfg.Brand, cfg.ServiceName())
+	}
+	if cfg.AdminBaseURL != "https://idp.corp.example.com" {
+		t.Fatalf("expected SAYREASON_ADMIN_ORIGIN fallback, got %s", cfg.AdminBaseURL)
+	}
+	if cfg.EffectiveJWKSURL() != "https://idp.corp.example.com/.well-known/jwks.json" {
+		t.Fatalf("expected SAYREASON_JWKS_URL fallback, got %s", cfg.EffectiveJWKSURL())
+	}
+
+	// Explicit SAYREASON_IDP_ORIGIN and RELAY_ADMIN_JWKS_URL must win over fallbacks.
+	t.Setenv("SAYREASON_IDP_ORIGIN", "https://user.sayreason.com/")
+	t.Setenv("RELAY_ADMIN_JWKS_URL", "https://user.sayreason.com/.well-known/jwks.json")
+	cfg2, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv explicit override failed: %v", err)
+	}
+	if cfg2.AdminBaseURL != "https://user.sayreason.com" {
+		t.Fatalf("expected SAYREASON_IDP_ORIGIN precedence, got %s", cfg2.AdminBaseURL)
+	}
+	if cfg2.EffectiveJWKSURL() != "https://user.sayreason.com/.well-known/jwks.json" {
+		t.Fatalf("expected RELAY_ADMIN_JWKS_URL precedence, got %s", cfg2.EffectiveJWKSURL())
+	}
+}
+
+func TestSayreasonContainerDeployAssets(t *testing.T) {
+	root := filepath.Join("..", "..")
+	mustContain := func(rel string, snippets ...string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		text := string(raw)
+		for _, want := range snippets {
+			if !strings.Contains(text, want) {
+				t.Fatalf("%s missing expected content %q", rel, want)
+			}
+		}
+	}
+
+	mustContain("Dockerfile",
+		"golang:1.24-alpine AS builder",
+		"CGO_ENABLED=0",
+		"alpine:3.21 AS runtime",
+		"USER 10001:10001",
+		"HEALTHCHECK",
+		"/readyz",
+		"SAYREASON_BRAND=sayreason",
+	)
+	mustContain(".dockerignore", ".env", "bin", "deploy")
+	mustContain("deploy/sayreason-relay@.service", "SAYREASON_BRAND=sayreason", "User=sayreason", "NoNewPrivileges=true")
+	mustContain("deploy/dfcode-relay@.service", "User=dfcode-relay", "ExecStart=/usr/local/bin/dfcode-relay")
+	mustContain("deploy/.env.example",
+		"SAYREASON_BRAND=sayreason",
+		"SAYREASON_IDP_ORIGIN=https://user.sayreason.com",
+		"SAYREASON_JWKS_URL=https://user.sayreason.com/.well-known/jwks.json",
+		"RELAY_ED25519_SEED_HEX=REPLACE_WITH_",
+		"RELAY_INTERNAL_SECRET=REPLACE_WITH_",
+		"PEER_HUB_OIDC_CLIENT_SECRET=REPLACE_WITH_",
+		"Form B",
+		"Form C",
+	)
+	mustContain("deploy/docker-compose.sayreason.yml",
+		"sayreason-peer-hub:",
+		"sayreason-relay:",
+		"sayreason-relay-2:",
+		"sayreason-redis:",
+		"sayreason-admin:",
+		"sayreason-knowledge-hub:",
+		"sayreason-superagent:",
+	)
+	mustContain("deploy/README-sayreason-deploy.md", "Form B", "Form C", "VACUUM INTO", "221.0.79.251")
 }

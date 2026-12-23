@@ -1,0 +1,15 @@
+.git
+.gitignore
+.DS_Store
+.env
+.env.*
+bin
+dfcode-relay
+sayreason-relay
+*.test
+*.out
+coverage.html
+deploy
+README.md
+Makefile
+Dockerfile*
