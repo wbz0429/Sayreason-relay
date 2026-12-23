@@ -26,7 +26,11 @@ func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *showVersion {
-		fmt.Printf("dfcode-relay %s\n", version)
+		svc := "dfcode-relay"
+		if os.Getenv("SAYREASON_BRAND") == config.BrandSayreason || os.Getenv("RELAY_BRAND") == config.BrandSayreason {
+			svc = "sayreason-relay"
+		}
+		fmt.Printf("%s %s\n", svc, version)
 		return
 	}
 
@@ -40,6 +44,7 @@ func main() {
 	slog.SetDefault(logger)
 
 	signer, err := auth.NewSigner(auth.SignerOptions{
+		Brand:       cfg.Brand,
 		SeedHex:     cfg.Ed25519SeedHex,
 		SeedFile:    cfg.Ed25519SeedFile,
 		PrevPubKeys: cfg.Ed25519PrevPubHex,
@@ -65,6 +70,22 @@ func main() {
 		CBThreshold:    cfg.AdminCBThreshold,
 		CBOpenDuration: cfg.AdminCBOpenDuration,
 	})
+
+	var jwksVerifier *auth.JWKSVerifier
+	if jwksURL := cfg.EffectiveJWKSURL(); jwksURL != "" {
+		v, err := auth.NewJWKSVerifier(auth.JWKSVerifierOptions{
+			JWKSURL:  jwksURL,
+			Issuer:   cfg.EffectiveIssuer(),
+			Audience: cfg.AdminAudience,
+			CacheTTL: cfg.JWKSRefreshInterval,
+		})
+		if err != nil {
+			logger.Error("failed to initialize Admin JWKS verifier", "err", err)
+			os.Exit(1)
+		}
+		jwksVerifier = v
+		logger.Info("Admin JWKS verifier enabled", "jwksUrl", jwksURL, "issuer", cfg.EffectiveIssuer(), "audience", cfg.AdminAudience)
+	}
 
 	var brk broker.Broker
 	if cfg.RedisURL != "" {
@@ -103,6 +124,7 @@ func main() {
 	}
 
 	h := hub.New(hub.Options{
+		BrandDisplayName:   cfg.BrandDisplayName(),
 		MaxHostsPerUser:    cfg.MaxHostsPerUser,
 		MaxMobilesPerHost:  cfg.MaxMobilesHost,
 		MaxHostsGlobal:     cfg.MaxHostsGlobal,
@@ -136,6 +158,7 @@ func main() {
 		Signer:      signer,
 		Revocations: revocations,
 		Guard:       guard,
+		JWKS:        jwksVerifier,
 		Broker:      brk,
 		Hub:         h,
 		Presigner:   presigner,
@@ -151,8 +174,10 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Info("dfcode-relay listening",
+		logger.Info(cfg.ServiceName()+" listening",
 			"version", version,
+			"brand", cfg.Brand,
+			"authMode", cfg.AuthMode,
 			"addr", cfg.ListenAddr,
 			"nodeId", cfg.NodeID,
 			"adminBaseUrl", cfg.AdminBaseURL,

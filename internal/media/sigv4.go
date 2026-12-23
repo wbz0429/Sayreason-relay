@@ -126,7 +126,11 @@ func (p *Presigner) MaxBytes() int64 {
 }
 
 func (p *Presigner) PresignPut(userID string, req PresignPutRequest) (*PresignPutResponse, error) {
-	prefix, err := userKeyPrefix(userID)
+	return p.PresignPutForScope("", userID, req)
+}
+
+func (p *Presigner) PresignPutForScope(orgID, userID string, req PresignPutRequest) (*PresignPutResponse, error) {
+	prefix, err := scopeKeyPrefix(orgID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +176,11 @@ func (p *Presigner) PresignPut(userID string, req PresignPutRequest) (*PresignPu
 }
 
 func (p *Presigner) PresignGet(userID, key string) (*PresignGetResponse, error) {
-	prefix, err := userKeyPrefix(userID)
+	return p.PresignGetForScope("", userID, key)
+}
+
+func (p *Presigner) PresignGetForScope(orgID, userID, key string) (*PresignGetResponse, error) {
+	prefix, err := scopeKeyPrefix(orgID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -195,12 +203,19 @@ func (p *Presigner) PresignGet(userID, key string) (*PresignGetResponse, error) 
 	}, nil
 }
 
-func userKeyPrefix(userID string) (string, error) {
+func scopeKeyPrefix(orgID, userID string) (string, error) {
 	uid := strings.TrimSpace(userID)
-	if !safeUserIDRe.MatchString(uid) || strings.Contains(uid, "..") {
+	if uid == "." || !safeUserIDRe.MatchString(uid) || strings.Contains(uid, "..") {
 		return "", ErrKeyForbidden
 	}
-	return "users/" + uid + "/", nil
+	oid := strings.TrimSpace(orgID)
+	if oid == "" {
+		return "users/" + uid + "/", nil
+	}
+	if oid == "." || !safeUserIDRe.MatchString(oid) || strings.Contains(oid, "..") {
+		return "", ErrKeyForbidden
+	}
+	return "orgs/" + oid + "/users/" + uid + "/", nil
 }
 
 func validateUserKey(prefix, key string) bool {

@@ -739,7 +739,7 @@ func TestMediaPresignEndpointsUnconfiguredAndConfigured(t *testing.T) {
 	var putOut media.PresignPutResponse
 	_ = json.NewDecoder(putResp.Body).Decode(&putOut)
 	_ = putResp.Body.Close()
-	if putResp.StatusCode != http.StatusOK || !strings.HasPrefix(putOut.Key, "users/user_a/") || !strings.Contains(putOut.URL, "X-Amz-Signature=") {
+	if putResp.StatusCode != http.StatusOK || !strings.HasPrefix(putOut.Key, "orgs/org_1/users/user_a/") || !strings.Contains(putOut.URL, "X-Amz-Signature=") {
 		t.Fatalf("unexpected presign-put: status=%d out=%+v", putResp.StatusCode, putOut)
 	}
 

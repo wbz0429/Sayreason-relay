@@ -2,21 +2,34 @@ package broker
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"strings"
 )
 
-// HostMeta matches the exact AssistantHostMeta JSON contract shared with dfcode engine and Sayreason-mobile.
+// TenantScope constructs a collision-free length-prefixed tenant key for Hub/Broker maps and Redis keys.
+func TenantScope(orgID, userID string) string {
+	orgID = strings.TrimSpace(orgID)
+	userID = strings.TrimSpace(userID)
+	return fmt.Sprintf("v2:%d:%s:%s", len(orgID), orgID, userID)
+}
+
+// HostMeta matches the AssistantHostMeta JSON contract shared with dfcode/sayreason engine and mobile.
 type HostMeta struct {
-	HostID             string  `json:"hostId"`
-	HostName           string  `json:"hostName"`
-	Platform           string  `json:"platform"`
-	Source             string  `json:"source"`
-	EngineVersion      string  `json:"engineVersion"`
-	AssistantSessionID *string `json:"assistantSessionId"`
-	OwnsAssistant      bool    `json:"ownsAssistant"`
-	FeishuCoexist      bool    `json:"feishuCoexist"`
-	ConnectedAt        int64   `json:"connectedAt"`
-	UpdatedAt          int64   `json:"updatedAt"`
+	HostID             string   `json:"hostId"`
+	HostName           string   `json:"hostName"`
+	Platform           string   `json:"platform"`
+	Source             string   `json:"source"`
+	Brand              string   `json:"brand,omitempty"`
+	EngineVersion      string   `json:"engineVersion"`
+	AssistantSessionID *string  `json:"assistantSessionId"`
+	OwnsAssistant      bool     `json:"ownsAssistant"`
+	OwnerEpoch         *int64   `json:"ownerEpoch,omitempty"`
+	OwnerPid           *int     `json:"ownerPid,omitempty"`
+	FeishuCoexist      bool     `json:"feishuCoexist"`
+	SupportedModes     []string `json:"supportedModes,omitempty"`
+	ConnectedAt        int64    `json:"connectedAt"`
+	UpdatedAt          int64    `json:"updatedAt"`
 }
 
 func (m HostMeta) Clone() HostMeta {
@@ -24,6 +37,17 @@ func (m HostMeta) Clone() HostMeta {
 	if m.AssistantSessionID != nil {
 		s := *m.AssistantSessionID
 		cp.AssistantSessionID = &s
+	}
+	if m.OwnerEpoch != nil {
+		v := *m.OwnerEpoch
+		cp.OwnerEpoch = &v
+	}
+	if m.OwnerPid != nil {
+		v := *m.OwnerPid
+		cp.OwnerPid = &v
+	}
+	if len(m.SupportedModes) > 0 {
+		cp.SupportedModes = append([]string(nil), m.SupportedModes...)
 	}
 	return cp
 }
@@ -68,6 +92,7 @@ const (
 type RelayEvent struct {
 	Kind       string    `json:"kind"`
 	FromNode   string    `json:"fromNode"`
+	OrgID      string    `json:"orgId,omitempty"`
 	UserID     string    `json:"userId"`
 	HostID     string    `json:"hostId"`
 	PeerID     string    `json:"peerId,omitempty"`
@@ -79,9 +104,12 @@ type RelayEvent struct {
 }
 
 type RevocationEvent struct {
+	FromNode          string `json:"fromNode,omitempty"`
+	OrgID             string `json:"orgId,omitempty"`
 	UserID            string `json:"userId"`
 	DeviceID          string `json:"deviceId,omitempty"`
 	MinAuthGeneration *int   `json:"minAuthGeneration,omitempty"`
+	RevokedAtSec      int64  `json:"revokedAtSec,omitempty"`
 	RevokedAtMs       int64  `json:"revokedAtMs"`
 }
 

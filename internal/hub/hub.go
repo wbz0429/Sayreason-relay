@@ -43,6 +43,7 @@ func (e *UpgradeError) Error() string {
 }
 
 type Options struct {
+	BrandDisplayName   string
 	MaxHostsPerUser    int
 	MaxMobilesPerHost  int
 	MaxHostsGlobal     int
@@ -59,7 +60,9 @@ type Options struct {
 
 type hostRoom struct {
 	hostID        string
+	orgID         string
 	userID        string
+	scopeKey      string
 	host          *Peer
 	meta          broker.HostMeta
 	mobiles       map[string]*Peer  // local mobiles connected to this host
@@ -72,7 +75,8 @@ type Hub struct {
 	nowFunc func() time.Time
 
 	mu             sync.RWMutex
-	roomsByUser    map[string]map[string]*hostRoom // userID -> hostID -> room
+	roomsByUser    map[string]map[string]*hostRoom // scopeKey -> hostID -> room
+	scopesByUser   map[string]map[string]struct{}  // userID -> set of scopeKeys (O(1) revocation lookup)
 	orphanMobiles  map[string]*Peer                // local mobiles targeting hosts on another node (peerID -> Peer)
 	totalLocalHost int
 	totalLocalMob  int
@@ -106,6 +110,9 @@ func New(opts Options) *Hub {
 	if opts.NowFunc == nil {
 		opts.NowFunc = time.Now
 	}
+	if strings.TrimSpace(opts.BrandDisplayName) == "" {
+		opts.BrandDisplayName = "DFCode"
+	}
 	if opts.Broker == nil {
 		opts.Broker = broker.NewMemoryBroker("local")
 	}
@@ -115,6 +122,7 @@ func New(opts Options) *Hub {
 		log:           opts.Logger,
 		nowFunc:       opts.NowFunc,
 		roomsByUser:   make(map[string]map[string]*hostRoom),
+		scopesByUser:  make(map[string]map[string]struct{}),
 		orphanMobiles: make(map[string]*Peer),
 		stopCh:        make(chan struct{}),
 	}
@@ -140,12 +148,18 @@ func (h *Hub) Stats() (hosts int, mobiles int) {
 	return h.totalLocalHost, h.totalLocalMob
 }
 
-// StatusForUser returns sorted online hosts strictly scoped to userID (combining local and broker-registered hosts).
+// StatusForUser returns sorted online hosts strictly scoped to bare userID (Phase A compat).
 func (h *Hub) StatusForUser(ctx context.Context, userID string) StatusResponse {
+	return h.StatusForScope(ctx, "", userID)
+}
+
+// StatusForScope returns sorted online hosts strictly scoped to (orgID, userID).
+func (h *Hub) StatusForScope(ctx context.Context, orgID, userID string) StatusResponse {
+	scopeKey := broker.TenantScope(orgID, userID)
 	hostMap := make(map[string]broker.HostMeta)
 
 	// Start with broker records (covers multi-node Redis deployments).
-	if recs, err := h.opts.Broker.ListHosts(ctx, userID); err == nil {
+	if recs, err := h.opts.Broker.ListHosts(ctx, scopeKey); err == nil {
 		for _, rec := range recs {
 			hostMap[rec.Meta.HostID] = rec.Meta.Clone()
 		}
@@ -153,7 +167,7 @@ func (h *Hub) StatusForUser(ctx context.Context, userID string) StatusResponse {
 
 	// Overlay local authoritative state.
 	h.mu.RLock()
-	if userRooms := h.roomsByUser[userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		for hostID, room := range userRooms {
 			if room.host != nil {
 				hostMap[hostID] = room.meta.Clone()
@@ -187,7 +201,13 @@ type UpgradeResolution struct {
 }
 
 func (h *Hub) CanAcceptUpgrade(ctx context.Context, role, rawHostID, userID string) (*UpgradeResolution, *UpgradeError) {
+	return h.CanAcceptUpgradeForScope(ctx, role, rawHostID, "", userID)
+}
+
+func (h *Hub) CanAcceptUpgradeForScope(ctx context.Context, role, rawHostID, orgID, userID string) (*UpgradeResolution, *UpgradeError) {
 	wanted := strings.TrimSpace(rawHostID)
+	scopeKey := broker.TenantScope(orgID, userID)
+	brand := h.opts.BrandDisplayName
 
 	if role == "host" {
 		if !hostIDRe.MatchString(wanted) {
@@ -198,7 +218,7 @@ func (h *Hub) CanAcceptUpgrade(ctx context.Context, role, rawHostID, userID stri
 			}
 		}
 		h.mu.RLock()
-		userRooms := h.roomsByUser[userID]
+		userRooms := h.roomsByUser[scopeKey]
 		_, exists := userRooms[wanted]
 		userHostCount := len(userRooms)
 		totalHosts := h.totalLocalHost
@@ -229,12 +249,12 @@ func (h *Hub) CanAcceptUpgrade(ctx context.Context, role, rawHostID, userID stri
 	// role == "mobile"
 	resolvedHostID := wanted
 	if resolvedHostID == "" || resolvedHostID == "auto" {
-		status := h.StatusForUser(ctx, userID)
+		status := h.StatusForScope(ctx, orgID, userID)
 		if status.PreferredHostID == nil {
 			return nil, &UpgradeError{
 				Status:  http.StatusNotFound,
 				Code:    "ASSISTANT_HOST_OFFLINE",
-				Message: "电脑端数字员工未在线，请先在电脑上启动 DFCode 或飞书桥接",
+				Message: "电脑端数字员工未在线，请先在电脑上启动 " + brand + " 或飞书桥接",
 			}
 		}
 		resolvedHostID = *status.PreferredHostID
@@ -251,7 +271,7 @@ func (h *Hub) CanAcceptUpgrade(ctx context.Context, role, rawHostID, userID stri
 	// Check local room first.
 	h.mu.RLock()
 	var localRoom *hostRoom
-	if userRooms := h.roomsByUser[userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		localRoom = userRooms[resolvedHostID]
 	}
 	if localRoom != nil && localRoom.host != nil {
@@ -272,12 +292,12 @@ func (h *Hub) CanAcceptUpgrade(ctx context.Context, role, rawHostID, userID stri
 	h.mu.RUnlock()
 
 	// Fallback to broker lookup (cross-node host in multi-instance Redis deployments).
-	rec, ok, err := h.opts.Broker.GetHost(ctx, userID, resolvedHostID)
+	rec, ok, err := h.opts.Broker.GetHost(ctx, scopeKey, resolvedHostID)
 	if err != nil || !ok || rec == nil || rec.NodeID == h.opts.Broker.NodeID() {
 		return nil, &UpgradeError{
 			Status:  http.StatusNotFound,
 			Code:    "ASSISTANT_HOST_OFFLINE",
-			Message: "目标电脑未在线，请确认电脑上的 DFCode 正在运行",
+			Message: "目标电脑未在线，请确认电脑上的 " + brand + " 正在运行",
 		}
 	}
 	return &UpgradeResolution{
@@ -303,17 +323,30 @@ func (h *Hub) Attach(conn *websocket.Conn, id PeerIdentity) *Peer {
 
 func (h *Hub) attachHost(peer *Peer) {
 	nowMs := h.nowFunc().UnixMilli()
+	scopeKey := broker.TenantScope(peer.orgID, peer.userID)
 	var oldHost *Peer
 	var oldMobiles []*Peer
 	var meta broker.HostMeta
 	var hadRemoteMobiles bool
 
 	h.mu.Lock()
-	userRooms, ok := h.roomsByUser[peer.userID]
+	if h.opts.Revocations != nil {
+		dev, ag, iat := peer.AuthState()
+		if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+			h.mu.Unlock()
+			peer.ForceClose(CloseCodeRevoked, "session revoked")
+			return
+		}
+	}
+	userRooms, ok := h.roomsByUser[scopeKey]
 	if !ok {
 		userRooms = make(map[string]*hostRoom)
-		h.roomsByUser[peer.userID] = userRooms
+		h.roomsByUser[scopeKey] = userRooms
 	}
+	if h.scopesByUser[peer.userID] == nil {
+		h.scopesByUser[peer.userID] = make(map[string]struct{})
+	}
+	h.scopesByUser[peer.userID][scopeKey] = struct{}{}
 
 	if existing, exists := userRooms[peer.hostID]; exists {
 		for _, mob := range existing.mobiles {
@@ -348,7 +381,9 @@ func (h *Hub) attachHost(peer *Peer) {
 		}
 		userRooms[peer.hostID] = &hostRoom{
 			hostID:        peer.hostID,
+			orgID:         peer.orgID,
 			userID:        peer.userID,
+			scopeKey:      scopeKey,
 			host:          peer,
 			meta:          meta,
 			mobiles:       make(map[string]*Peer),
@@ -367,10 +402,11 @@ func (h *Hub) attachHost(peer *Peer) {
 
 	// Notify other nodes if this host took over from another node or had remote mobiles.
 	bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = h.opts.Broker.RegisterHost(bgCtx, peer.userID, meta)
+	_ = h.opts.Broker.RegisterHost(bgCtx, scopeKey, meta)
 	if hadRemoteMobiles || oldHost == nil {
 		_ = h.opts.Broker.PublishBroadcast(bgCtx, broker.RelayEvent{
 			Kind:   broker.EventKindHostReplaced,
+			OrgID:  peer.orgID,
 			UserID: peer.userID,
 			HostID: peer.hostID,
 		})
@@ -385,10 +421,11 @@ func (h *Hub) attachHost(peer *Peer) {
 }
 
 func (h *Hub) attachMobile(peer *Peer) {
+	scopeKey := broker.TenantScope(peer.orgID, peer.userID)
 	// Cross-node mobile targeting host on another instance.
 	if peer.hostNodeID != "" && peer.hostNodeID != h.opts.Broker.NodeID() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		rec, ok, err := h.opts.Broker.GetHost(ctx, peer.userID, peer.hostID)
+		rec, ok, err := h.opts.Broker.GetHost(ctx, scopeKey, peer.hostID)
 		if err != nil || !ok || rec == nil {
 			cancel()
 			peer.ForceClose(CloseCodeNotFound, "电脑端数字员工未在线")
@@ -396,6 +433,15 @@ func (h *Hub) attachMobile(peer *Peer) {
 		}
 
 		h.mu.Lock()
+		if h.opts.Revocations != nil {
+			dev, ag, iat := peer.AuthState()
+			if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+				h.mu.Unlock()
+				cancel()
+				peer.ForceClose(CloseCodeRevoked, "session revoked")
+				return
+			}
+		}
 		h.orphanMobiles[peer.peerID] = peer
 		h.totalLocalMob++
 		h.mu.Unlock()
@@ -408,6 +454,7 @@ func (h *Hub) attachMobile(peer *Peer) {
 
 		_ = h.opts.Broker.PublishToNode(ctx, peer.hostNodeID, broker.RelayEvent{
 			Kind:       broker.EventKindPeerJoined,
+			OrgID:      peer.orgID,
 			UserID:     peer.userID,
 			HostID:     peer.hostID,
 			PeerID:     peer.peerID,
@@ -424,8 +471,16 @@ func (h *Hub) attachMobile(peer *Peer) {
 	var rejectReason string
 
 	h.mu.Lock()
+	if h.opts.Revocations != nil {
+		dev, ag, iat := peer.AuthState()
+		if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+			h.mu.Unlock()
+			peer.ForceClose(CloseCodeRevoked, "session revoked")
+			return
+		}
+	}
 	var room *hostRoom
-	if userRooms := h.roomsByUser[peer.userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		room = userRooms[peer.hostID]
 	}
 	if room == nil || room.host == nil {
@@ -503,6 +558,7 @@ func (h *Hub) handleMobileMessage(peer *Peer, data []byte) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = h.opts.Broker.PublishToNode(ctx, peer.hostNodeID, broker.RelayEvent{
 			Kind:    broker.EventKindMobileToHost,
+			OrgID:   peer.orgID,
 			UserID:  peer.userID,
 			HostID:  peer.hostID,
 			PeerID:  peer.peerID,
@@ -512,9 +568,10 @@ func (h *Hub) handleMobileMessage(peer *Peer, data []byte) {
 		return
 	}
 
+	scopeKey := broker.TenantScope(peer.orgID, peer.userID)
 	h.mu.RLock()
 	var hostPeer *Peer
-	if userRooms := h.roomsByUser[peer.userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		if room := userRooms[peer.hostID]; room != nil && room.mobiles[peer.peerID] == peer {
 			hostPeer = room.host
 		}
@@ -631,11 +688,13 @@ func (h *Hub) handleReauth(peer *Peer, ticket string) {
 		peer.Send(errFrame)
 		return
 	}
-	if claims.Sub != peer.userID || claims.Role != peer.role {
+	peerDev, peerAG, _ := peer.AuthState()
+	if claims.Sub != peer.userID || claims.Org != peer.orgID || claims.Role != peer.role ||
+		(peerDev != "" && claims.Dev != peerDev) || claims.AG < peerAG {
 		errFrame, _ := json.Marshal(map[string]any{
 			"type":    "relay/reauth_error",
 			"code":    "IDENTITY_MISMATCH",
-			"message": "ticket subject or role mismatch",
+			"message": "ticket subject, org, device, auth_gen, or role mismatch",
 		})
 		peer.Send(errFrame)
 		peer.CloseGraceful(CloseCodeRevoked, "reauth identity mismatch")
@@ -653,7 +712,7 @@ func (h *Hub) handleReauth(peer *Peer, ticket string) {
 	}
 
 	expiresAtMs := claims.EXP * 1000
-	peer.UpdateAuth(claims.Dev, claims.AG, expiresAtMs)
+	peer.UpdateAuth(claims.Dev, claims.AG, claims.EffectiveAuthIAT(), expiresAtMs)
 	okFrame, _ := json.Marshal(map[string]any{
 		"type":      "relay/reauth_ok",
 		"expiresAt": expiresAtMs,
@@ -662,13 +721,22 @@ func (h *Hub) handleReauth(peer *Peer, ticket string) {
 }
 
 func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
+	scopeKey := broker.TenantScope(peer.orgID, peer.userID)
 	var next broker.HostMeta
 	var mobiles []*Peer
 	var hasRemote bool
 
 	h.mu.Lock()
+	if h.opts.Revocations != nil {
+		dev, ag, iat := peer.AuthState()
+		if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+			h.mu.Unlock()
+			peer.ForceClose(CloseCodeRevoked, "session revoked")
+			return
+		}
+	}
 	var room *hostRoom
-	if userRooms := h.roomsByUser[peer.userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		room = userRooms[peer.hostID]
 	}
 	if room == nil || room.host != peer {
@@ -686,6 +754,12 @@ func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
 	if v, ok := parseClampedString(raw["source"], 40, false); ok {
 		next.Source = v
 	}
+	if v, ok := parseClampedString(raw["brand"], 24, false); ok {
+		low := strings.ToLower(v)
+		if low == "dfcode" || low == "sayreason" {
+			next.Brand = low
+		}
+	}
 	if v, ok := parseClampedString(raw["engineVersion"], 64, true); ok {
 		next.EngineVersion = v
 	}
@@ -695,8 +769,19 @@ func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
 	if v, ok := parseBoolField(raw["ownsAssistant"]); ok {
 		next.OwnsAssistant = v
 	}
+	if v, ok := parseOptionalInt64Field(raw["ownerEpoch"]); ok && v >= 0 {
+		val := v
+		next.OwnerEpoch = &val
+	}
+	if v, ok := parseOptionalIntField(raw["ownerPid"]); ok && v > 0 {
+		val := v
+		next.OwnerPid = &val
+	}
 	if v, ok := parseBoolField(raw["feishuCoexist"]); ok {
 		next.FeishuCoexist = v
+	}
+	if modes, ok := parseStringListField(raw["supportedModes"], 8, 32); ok {
+		next.SupportedModes = modes
 	}
 	next.UpdatedAt = h.nowFunc().UnixMilli()
 	room.meta = next
@@ -708,11 +793,12 @@ func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
 	h.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = h.opts.Broker.UpdateHost(ctx, peer.userID, next)
+	_ = h.opts.Broker.UpdateHost(ctx, scopeKey, next)
 	if hasRemote {
 		metaCopy := next.Clone()
 		_ = h.opts.Broker.PublishBroadcast(ctx, broker.RelayEvent{
 			Kind:   broker.EventKindHostUpdated,
+			OrgID:  peer.orgID,
 			UserID: peer.userID,
 			HostID: peer.hostID,
 			Host:   &metaCopy,
@@ -730,11 +816,12 @@ func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
 }
 
 func (h *Hub) forwardHostFrame(hostPeer *Peer, targetPeerID, payload string) {
+	scopeKey := broker.TenantScope(hostPeer.orgID, hostPeer.userID)
 	var localMobile *Peer
 	var remoteNodeID string
 
 	h.mu.RLock()
-	if userRooms := h.roomsByUser[hostPeer.userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		if room := userRooms[hostPeer.hostID]; room != nil && room.host == hostPeer {
 			localMobile = room.mobiles[targetPeerID]
 			if localMobile == nil {
@@ -752,6 +839,7 @@ func (h *Hub) forwardHostFrame(hostPeer *Peer, targetPeerID, payload string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = h.opts.Broker.PublishToNode(ctx, remoteNodeID, broker.RelayEvent{
 			Kind:    broker.EventKindHostToMobile,
+			OrgID:   hostPeer.orgID,
 			UserID:  hostPeer.userID,
 			HostID:  hostPeer.hostID,
 			PeerID:  targetPeerID,
@@ -762,11 +850,12 @@ func (h *Hub) forwardHostFrame(hostPeer *Peer, targetPeerID, payload string) {
 }
 
 func (h *Hub) handleHostClosePeer(hostPeer *Peer, targetPeerID, reason string) {
+	scopeKey := broker.TenantScope(hostPeer.orgID, hostPeer.userID)
 	var localMobile *Peer
 	var remoteNodeID string
 
 	h.mu.Lock()
-	if userRooms := h.roomsByUser[hostPeer.userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		if room := userRooms[hostPeer.hostID]; room != nil && room.host == hostPeer {
 			if mob, ok := room.mobiles[targetPeerID]; ok {
 				delete(room.mobiles, targetPeerID)
@@ -788,6 +877,7 @@ func (h *Hub) handleHostClosePeer(hostPeer *Peer, targetPeerID, reason string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = h.opts.Broker.PublishToNode(ctx, remoteNodeID, broker.RelayEvent{
 			Kind:   broker.EventKindClosePeer,
+			OrgID:  hostPeer.orgID,
 			UserID: hostPeer.userID,
 			HostID: hostPeer.hostID,
 			PeerID: targetPeerID,
@@ -798,13 +888,14 @@ func (h *Hub) handleHostClosePeer(hostPeer *Peer, targetPeerID, reason string) {
 }
 
 func (h *Hub) onPeerClose(peer *Peer) {
+	scopeKey := broker.TenantScope(peer.orgID, peer.userID)
 	if peer.role == "host" {
 		var mobiles []*Peer
 		var removed bool
 		var hadRemote bool
 
 		h.mu.Lock()
-		if userRooms := h.roomsByUser[peer.userID]; userRooms != nil {
+		if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 			if room := userRooms[peer.hostID]; room != nil && room.host == peer {
 				removed = true
 				room.host = nil
@@ -819,7 +910,8 @@ func (h *Hub) onPeerClose(peer *Peer) {
 
 				delete(userRooms, peer.hostID)
 				if len(userRooms) == 0 {
-					delete(h.roomsByUser, peer.userID)
+					delete(h.roomsByUser, scopeKey)
+					h.removeUserScopeLocked(peer.userID, scopeKey)
 				}
 			}
 		}
@@ -830,10 +922,11 @@ func (h *Hub) onPeerClose(peer *Peer) {
 				mob.ForceClose(CloseCodeHostOffline, "电脑端数字员工已离线")
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = h.opts.Broker.UnregisterHost(ctx, peer.userID, peer.hostID)
+			_ = h.opts.Broker.UnregisterHost(ctx, scopeKey, peer.hostID)
 			if hadRemote {
 				_ = h.opts.Broker.PublishBroadcast(ctx, broker.RelayEvent{
 					Kind:   broker.EventKindHostOffline,
+					OrgID:  peer.orgID,
 					UserID: peer.userID,
 					HostID: peer.hostID,
 				})
@@ -857,6 +950,7 @@ func (h *Hub) onPeerClose(peer *Peer) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = h.opts.Broker.PublishToNode(ctx, peer.hostNodeID, broker.RelayEvent{
 				Kind:   broker.EventKindPeerLeft,
+				OrgID:  peer.orgID,
 				UserID: peer.userID,
 				HostID: peer.hostID,
 				PeerID: peer.peerID,
@@ -868,7 +962,7 @@ func (h *Hub) onPeerClose(peer *Peer) {
 
 	var hostPeer *Peer
 	h.mu.Lock()
-	if userRooms := h.roomsByUser[peer.userID]; userRooms != nil {
+	if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 		if room := userRooms[peer.hostID]; room != nil {
 			if cur := room.mobiles[peer.peerID]; cur == peer {
 				delete(room.mobiles, peer.peerID)
@@ -893,20 +987,28 @@ func (h *Hub) RevokeLocal(ev broker.RevocationEvent) int {
 	var toClose []*Peer
 
 	h.mu.RLock()
-	if userRooms := h.roomsByUser[ev.UserID]; userRooms != nil {
-		for _, room := range userRooms {
-			if room.host != nil && auth.RuleMatches(room.host.userID, ev.UserID, room.host.DeviceID(), ev.DeviceID, room.host.AuthGeneration(), ev.MinAuthGeneration) {
-				toClose = append(toClose, room.host)
+	for scopeKey := range h.scopesByUser[ev.UserID] {
+		for _, room := range h.roomsByUser[scopeKey] {
+			if ev.OrgID != "" && room.orgID != "" && room.orgID != ev.OrgID {
+				continue
+			}
+			if room.host != nil {
+				dev, ag, iat := room.host.AuthState()
+				if auth.RuleMatchesWithOrgAt(room.host.orgID, ev.OrgID, room.host.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, iat, ev.RevokedAtSec) {
+					toClose = append(toClose, room.host)
+				}
 			}
 			for _, mob := range room.mobiles {
-				if auth.RuleMatches(mob.userID, ev.UserID, mob.DeviceID(), ev.DeviceID, mob.AuthGeneration(), ev.MinAuthGeneration) {
+				dev, ag, iat := mob.AuthState()
+				if auth.RuleMatchesWithOrgAt(mob.orgID, ev.OrgID, mob.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, iat, ev.RevokedAtSec) {
 					toClose = append(toClose, mob)
 				}
 			}
 		}
 	}
 	for _, mob := range h.orphanMobiles {
-		if auth.RuleMatches(mob.userID, ev.UserID, mob.DeviceID(), ev.DeviceID, mob.AuthGeneration(), ev.MinAuthGeneration) {
+		dev, ag, iat := mob.AuthState()
+		if auth.RuleMatchesWithOrgAt(mob.orgID, ev.OrgID, mob.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, iat, ev.RevokedAtSec) {
 			toClose = append(toClose, mob)
 		}
 	}
@@ -916,6 +1018,15 @@ func (h *Hub) RevokeLocal(ev broker.RevocationEvent) int {
 		p.ForceClose(CloseCodeRevoked, "session revoked")
 	}
 	return len(toClose)
+}
+
+func (h *Hub) removeUserScopeLocked(userID, scopeKey string) {
+	if scopes := h.scopesByUser[userID]; scopes != nil {
+		delete(scopes, scopeKey)
+		if len(scopes) == 0 {
+			delete(h.scopesByUser, userID)
+		}
+	}
 }
 
 // Drain notifies every active connection with relay/drain (retryAfterMs 200..3000) and closes in staggered batches with 1012.
@@ -1011,11 +1122,12 @@ func (h *Hub) sweepExpiredPeers() {
 }
 
 func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
+	scopeKey := broker.TenantScope(ev.OrgID, ev.UserID)
 	switch ev.Kind {
 	case broker.EventKindPeerJoined:
 		var hostPeer *Peer
 		h.mu.Lock()
-		if userRooms := h.roomsByUser[ev.UserID]; userRooms != nil {
+		if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 			if room := userRooms[ev.HostID]; room != nil && room.host != nil {
 				room.remoteMobiles[ev.PeerID] = ev.FromNode
 				hostPeer = room.host
@@ -1038,7 +1150,7 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 	case broker.EventKindPeerLeft:
 		var hostPeer *Peer
 		h.mu.Lock()
-		if userRooms := h.roomsByUser[ev.UserID]; userRooms != nil {
+		if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 			if room := userRooms[ev.HostID]; room != nil {
 				delete(room.remoteMobiles, ev.PeerID)
 				hostPeer = room.host
@@ -1053,7 +1165,7 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 	case broker.EventKindMobileToHost:
 		var hostPeer *Peer
 		h.mu.RLock()
-		if userRooms := h.roomsByUser[ev.UserID]; userRooms != nil {
+		if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 			if room := userRooms[ev.HostID]; room != nil {
 				hostPeer = room.host
 			}
@@ -1075,6 +1187,9 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 	case broker.EventKindHostToMobile:
 		h.mu.RLock()
 		mob := h.orphanMobiles[ev.PeerID]
+		if mob != nil && (mob.orgID != ev.OrgID || mob.userID != ev.UserID || mob.hostID != ev.HostID) {
+			mob = nil
+		}
 		h.mu.RUnlock()
 		if mob != nil {
 			mob.Send([]byte(ev.Payload))
@@ -1083,9 +1198,11 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 	case broker.EventKindClosePeer:
 		h.mu.Lock()
 		mob := h.orphanMobiles[ev.PeerID]
-		if mob != nil {
+		if mob != nil && mob.orgID == ev.OrgID && mob.userID == ev.UserID && mob.hostID == ev.HostID {
 			delete(h.orphanMobiles, ev.PeerID)
 			h.totalLocalMob--
+		} else {
+			mob = nil
 		}
 		h.mu.Unlock()
 		if mob != nil {
@@ -1103,7 +1220,7 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 		h.mu.RLock()
 		var targets []*Peer
 		for _, mob := range h.orphanMobiles {
-			if mob.userID == ev.UserID && mob.hostID == ev.HostID {
+			if mob.userID == ev.UserID && mob.orgID == ev.OrgID && mob.hostID == ev.HostID {
 				targets = append(targets, mob)
 			}
 		}
@@ -1117,7 +1234,7 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 		var targets []*Peer
 		h.mu.Lock()
 		if ev.Kind == broker.EventKindHostReplaced {
-			if userRooms := h.roomsByUser[ev.UserID]; userRooms != nil {
+			if userRooms := h.roomsByUser[scopeKey]; userRooms != nil {
 				if room := userRooms[ev.HostID]; room != nil {
 					oldHost = room.host
 					for _, mob := range room.mobiles {
@@ -1131,13 +1248,14 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 					}
 					delete(userRooms, ev.HostID)
 					if len(userRooms) == 0 {
-						delete(h.roomsByUser, ev.UserID)
+						delete(h.roomsByUser, scopeKey)
+						h.removeUserScopeLocked(ev.UserID, scopeKey)
 					}
 				}
 			}
 		}
 		for pid, mob := range h.orphanMobiles {
-			if mob.userID == ev.UserID && mob.hostID == ev.HostID {
+			if mob.userID == ev.UserID && mob.orgID == ev.OrgID && mob.hostID == ev.HostID {
 				targets = append(targets, mob)
 				delete(h.orphanMobiles, pid)
 				h.totalLocalMob--
@@ -1155,7 +1273,9 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 
 func (h *Hub) handleBrokerRevocation(ev broker.RevocationEvent) {
 	if h.opts.Revocations != nil {
-		h.opts.Revocations.Revoke(ev.UserID, ev.DeviceID, ev.MinAuthGeneration)
+		if !h.opts.Revocations.RevokeWithOrgAt(ev.OrgID, ev.UserID, ev.DeviceID, ev.MinAuthGeneration, ev.RevokedAtSec) {
+			return
+		}
 	}
 	h.RevokeLocal(ev)
 }
@@ -1220,4 +1340,53 @@ func parseBoolField(raw json.RawMessage) (bool, bool) {
 		return false, false
 	}
 	return b, true
+}
+
+func parseOptionalInt64Field(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 0, false
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseOptionalIntField(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return 0, false
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseStringListField(raw json.RawMessage, maxItems, maxItemLen int) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var items []string
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, false
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		s := strings.TrimSpace(item)
+		if s == "" || len(s) > maxItemLen {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	return out, true
 }

@@ -11,8 +11,17 @@ import (
 )
 
 const (
+	AuthModeLegacyGuard = "legacy_guard"
+	AuthModeHybrid      = "hybrid"
+	AuthModeJWKSOnly    = "jwks_only"
+
+	BrandDFCode    = "dfcode"
+	BrandSayreason = "sayreason"
+
 	DefaultListenAddr           = ":7401"
 	DefaultAdminBaseURL         = "https://user.dfcode.cn"
+	DefaultAdminAudience        = "assistant-relay"
+	DefaultJWKSRefreshSeconds   = 300
 	DefaultAdminMaxQPS          = 20.0
 	DefaultAdminMaxConcurrency  = 4
 	DefaultAdminTimeoutMs       = 5000
@@ -42,14 +51,20 @@ type Config struct {
 	ListenAddr string
 	NodeID     string
 	LogLevel   string
+	Brand      string // "dfcode" | "sayreason"
 
 	// Public URL configuration
 	PublicWSURL   string // e.g. wss://relay.dfcode.cn/v1/ws
 	PublicBaseURL string // e.g. https://relay.dfcode.cn
 	CORSOrigins   string // comma-separated origins or "*"
 
-	// Admin identity verification & Admin-Guard
+	// Auth mode & Admin identity verification (Phase A legacy_guard -> Phase B hybrid / jwks_only)
+	AuthMode            string // "legacy_guard" | "hybrid" | "jwks_only"
 	AdminBaseURL        string
+	AdminJWKSURL        string
+	AdminIssuer         string
+	AdminAudience       string
+	JWKSRefreshInterval time.Duration
 	AdminMaxQPS         float64
 	AdminMaxBurst       int
 	AdminMaxConcurrency int
@@ -121,8 +136,36 @@ func LoadFromEnv() (Config, error) {
 		cfg.CORSOrigins = v
 	}
 
-	if v := strings.TrimSpace(os.Getenv("ADMIN_BASE_URL")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("SAYREASON_BRAND")); v != "" {
+		cfg.Brand = strings.ToLower(v)
+	} else if v := strings.TrimSpace(os.Getenv("RELAY_BRAND")); v != "" {
+		cfg.Brand = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_AUTH_MODE")); v != "" {
+		cfg.AuthMode = strings.ToLower(v)
+	} else if v := strings.TrimSpace(os.Getenv("AUTH_MODE")); v != "" {
+		cfg.AuthMode = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("SAYREASON_IDP_ORIGIN")); v != "" {
 		cfg.AdminBaseURL = strings.TrimRight(v, "/")
+	} else if v := strings.TrimSpace(os.Getenv("ADMIN_BASE_URL")); v != "" {
+		cfg.AdminBaseURL = strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_ADMIN_JWKS_URL")); v != "" {
+		cfg.AdminJWKSURL = v
+	} else if v := strings.TrimSpace(os.Getenv("SAYREASON_ADMIN_JWKS_URL")); v != "" {
+		cfg.AdminJWKSURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_ADMIN_ISSUER")); v != "" {
+		cfg.AdminIssuer = strings.TrimRight(v, "/")
+	} else if v := strings.TrimSpace(os.Getenv("SAYREASON_ADMIN_ISSUER")); v != "" {
+		cfg.AdminIssuer = strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("RELAY_ADMIN_AUDIENCE")); v != "" {
+		cfg.AdminAudience = v
+	}
+	if err := parseEnvSec("RELAY_JWKS_REFRESH_SECONDS", &cfg.JWKSRefreshInterval); err != nil {
+		return cfg, err
 	}
 	if err := parseEnvFloat("ADMIN_MAX_QPS", &cfg.AdminMaxQPS); err != nil {
 		return cfg, err
@@ -246,8 +289,12 @@ func Default() Config {
 		ListenAddr:          DefaultListenAddr,
 		NodeID:              fmt.Sprintf("%s-%s", host, hex.EncodeToString(suffix[:])),
 		LogLevel:            "info",
+		Brand:               BrandDFCode,
 		CORSOrigins:         "*",
+		AuthMode:            AuthModeLegacyGuard,
 		AdminBaseURL:        DefaultAdminBaseURL,
+		AdminAudience:       DefaultAdminAudience,
+		JWKSRefreshInterval: time.Duration(DefaultJWKSRefreshSeconds) * time.Second,
 		AdminMaxQPS:         DefaultAdminMaxQPS,
 		AdminMaxConcurrency: DefaultAdminMaxConcurrency,
 		AdminTimeout:        time.Duration(DefaultAdminTimeoutMs) * time.Millisecond,
@@ -276,7 +323,44 @@ func Default() Config {
 	}
 }
 
+func (c Config) EffectiveJWKSURL() string {
+	if strings.TrimSpace(c.AdminJWKSURL) != "" {
+		return strings.TrimSpace(c.AdminJWKSURL)
+	}
+	if c.AuthMode == AuthModeHybrid || c.AuthMode == AuthModeJWKSOnly {
+		return strings.TrimRight(c.AdminBaseURL, "/") + "/.well-known/jwks.json"
+	}
+	return ""
+}
+
+func (c Config) EffectiveIssuer() string {
+	if strings.TrimSpace(c.AdminIssuer) != "" {
+		return strings.TrimRight(strings.TrimSpace(c.AdminIssuer), "/")
+	}
+	return strings.TrimRight(c.AdminBaseURL, "/")
+}
+
+func (c Config) BrandDisplayName() string {
+	if c.Brand == BrandSayreason {
+		return "Sayreason"
+	}
+	return "DFCode"
+}
+
+func (c Config) ServiceName() string {
+	if c.Brand == BrandSayreason {
+		return "sayreason-relay"
+	}
+	return "dfcode-relay"
+}
+
 func (c Config) Validate() error {
+	if c.Brand != BrandDFCode && c.Brand != BrandSayreason {
+		return fmt.Errorf("SAYREASON_BRAND/RELAY_BRAND must be 'dfcode' or 'sayreason'")
+	}
+	if c.AuthMode != AuthModeLegacyGuard && c.AuthMode != AuthModeHybrid && c.AuthMode != AuthModeJWKSOnly {
+		return fmt.Errorf("RELAY_AUTH_MODE/AUTH_MODE must be 'legacy_guard', 'hybrid', or 'jwks_only'")
+	}
 	if c.AdminMaxQPS <= 0 {
 		return fmt.Errorf("ADMIN_MAX_QPS must be > 0")
 	}

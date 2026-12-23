@@ -29,10 +29,12 @@ type PeerConfig struct {
 
 type PeerIdentity struct {
 	Role           string
+	OrgID          string
 	UserID         string
 	EmployeeID     string
 	DeviceID       string
 	AuthGeneration int
+	IssuedAtSec    int64
 	HostID         string
 	PeerID         string
 	HostNodeID     string // for mobile connected to host on another node
@@ -45,6 +47,7 @@ type Peer struct {
 	log  *slog.Logger
 
 	role       string
+	orgID      string
 	userID     string
 	employeeID string
 	hostID     string
@@ -54,6 +57,7 @@ type Peer struct {
 	metaMu      sync.RWMutex
 	deviceID    string
 	authGen     int
+	issuedAtSec int64
 	expiresAtMs atomic.Int64
 
 	qMu         sync.Mutex
@@ -108,14 +112,16 @@ func newPeer(
 		cfg:        cfg,
 		log:        logger,
 		role:       id.Role,
+		orgID:      id.OrgID,
 		userID:     id.UserID,
 		employeeID: id.EmployeeID,
 		hostID:     id.HostID,
 		peerID:     id.PeerID,
 		hostNodeID: id.HostNodeID,
-		deviceID:   id.DeviceID,
-		authGen:    id.AuthGeneration,
-		notify:     make(chan struct{}, 1),
+		deviceID:    id.DeviceID,
+		authGen:     id.AuthGeneration,
+		issuedAtSec: id.IssuedAtSec,
+		notify:      make(chan struct{}, 1),
 		done:       make(chan struct{}),
 		onMessage:  onMessage,
 		onClose:    onClose,
@@ -125,6 +131,7 @@ func newPeer(
 }
 
 func (p *Peer) Role() string       { return p.role }
+func (p *Peer) OrgID() string      { return p.orgID }
 func (p *Peer) UserID() string     { return p.userID }
 func (p *Peer) EmployeeID() string { return p.employeeID }
 func (p *Peer) HostID() string     { return p.hostID }
@@ -150,12 +157,21 @@ func (p *Peer) AuthGeneration() int {
 	return p.authGen
 }
 
-func (p *Peer) UpdateAuth(deviceID string, authGen int, expiresAtMs int64) {
+func (p *Peer) AuthState() (deviceID string, authGen int, issuedAtSec int64) {
+	p.metaMu.RLock()
+	defer p.metaMu.RUnlock()
+	return p.deviceID, p.authGen, p.issuedAtSec
+}
+
+func (p *Peer) UpdateAuth(deviceID string, authGen int, issuedAtSec int64, expiresAtMs int64) {
 	p.metaMu.Lock()
 	if deviceID != "" {
 		p.deviceID = deviceID
 	}
 	p.authGen = authGen
+	if issuedAtSec > 0 {
+		p.issuedAtSec = issuedAtSec
+	}
 	p.metaMu.Unlock()
 	p.expiresAtMs.Store(expiresAtMs)
 }

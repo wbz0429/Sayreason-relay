@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	TicketAlg = "EdDSA"
-	TicketTyp = "dfcode-relay+jwt"
+	TicketAlg          = "EdDSA"
+	TicketTyp          = "dfcode-relay+jwt"
+	SayreasonTicketTyp = "sayreason-relay+jwt"
 )
 
 var (
@@ -28,16 +29,30 @@ var (
 )
 
 type TicketClaims struct {
-	Sub  string `json:"sub"`
-	Emp  string `json:"emp"`
-	Org  string `json:"org"`
-	Dev  string `json:"dev,omitempty"`
-	Role string `json:"role"`
-	AG   int    `json:"ag"`
-	Name string `json:"name,omitempty"`
-	IAT  int64  `json:"iat"`
-	EXP  int64  `json:"exp"`
-	JTI  string `json:"jti"`
+	Sub        string `json:"sub"`
+	Emp        string `json:"emp"`
+	Org        string `json:"org"`
+	Dev        string `json:"dev,omitempty"`
+	Role       string `json:"role"`
+	AG         int    `json:"ag"`
+	Name       string `json:"name,omitempty"`
+	IAT        int64  `json:"iat"`
+	AuthIAT    int64  `json:"aiat,omitempty"`
+	EXP        int64  `json:"exp"`
+	GraceUntil int64  `json:"gu,omitempty"`
+	JTI        string `json:"jti"`
+}
+
+// EffectiveAuthIAT returns the upstream IdP authentication timestamp (Admin JWT iat)
+// when present, falling back to the Relay ticket's own IAT for legacy Phase A tickets.
+func (c *TicketClaims) EffectiveAuthIAT() int64 {
+	if c == nil {
+		return 0
+	}
+	if c.AuthIAT > 0 {
+		return c.AuthIAT
+	}
+	return c.IAT
 }
 
 type jwtHeader struct {
@@ -47,6 +62,7 @@ type jwtHeader struct {
 }
 
 type SignerOptions struct {
+	Brand         string
 	SeedHex       string
 	SeedFile      string
 	PrevPubKeys   []string
@@ -56,6 +72,7 @@ type SignerOptions struct {
 }
 
 type Signer struct {
+	ticketTyp     string
 	priv          ed25519.PrivateKey
 	pub           ed25519.PublicKey
 	kid           string
@@ -142,7 +159,12 @@ func NewSigner(opts SignerOptions) (*Signer, error) {
 		randFloat = cryptoRandFloat64
 	}
 
+	ticketTyp := TicketTyp
+	if strings.EqualFold(strings.TrimSpace(opts.Brand), "sayreason") {
+		ticketTyp = SayreasonTicketTyp
+	}
 	return &Signer{
+		ticketTyp:     ticketTyp,
 		priv:          priv,
 		pub:           pub,
 		kid:           kid,
@@ -171,12 +193,38 @@ func (s *Signer) Now() time.Time {
 	return s.nowFunc()
 }
 
-// ShardKey returns the first 8 lowercase hex characters of HMAC-SHA256(shardSecret, userId).
+// ShardKey returns the first 8 lowercase hex characters of HMAC-SHA256(shardSecret, scope).
 func (s *Signer) ShardKey(userID string) string {
 	mac := hmac.New(sha256.New, s.shardSecret)
 	mac.Write([]byte(userID))
 	sum := mac.Sum(nil)
 	return hex.EncodeToString(sum[:4])
+}
+
+// ShardKeyForScope returns a tenant-scoped shard key while preserving exact legacy output when orgID is empty.
+func (s *Signer) ShardKeyForScope(orgID, userID string) string {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return s.ShardKey(userID)
+	}
+	return s.ShardKey(orgID + "\x00" + userID)
+}
+
+// IsRelayTicket checks whether the unverified JWT header declares a Relay-issued edge ticket.
+func IsRelayTicket(token string) bool {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return false
+	}
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	var hdr jwtHeader
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+		return false
+	}
+	return hdr.Alg == TicketAlg && (hdr.Typ == TicketTyp || hdr.Typ == SayreasonTicketTyp)
 }
 
 // ComputeRenewAfter returns nowMs + int64(ttlMs * (0.45 + rand(0..0.20))).
@@ -219,9 +267,13 @@ func (s *Signer) Sign(claims TicketClaims, ttl time.Duration) (token string, exp
 		claims.JTI = randomHex(12)
 	}
 
+	typ := s.ticketTyp
+	if typ == "" {
+		typ = TicketTyp
+	}
 	hdrBytes, err := json.Marshal(jwtHeader{
 		Alg: TicketAlg,
-		Typ: TicketTyp,
+		Typ: typ,
 		Kid: s.kid,
 	})
 	if err != nil {
@@ -263,7 +315,7 @@ func (s *Signer) VerifyWithGrace(token string, maxGrace time.Duration) (*TicketC
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return nil, ErrTokenMalformed
 	}
-	if hdr.Alg != TicketAlg || hdr.Typ != TicketTyp {
+	if hdr.Alg != TicketAlg || (hdr.Typ != TicketTyp && hdr.Typ != SayreasonTicketTyp) {
 		return nil, ErrTokenInvalid
 	}
 
