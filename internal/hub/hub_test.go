@@ -180,3 +180,111 @@ func TestSlowConsumerBoundedQueueEviction(t *testing.T) {
 		t.Fatal("evicted slow consumer writePump did not terminate")
 	}
 }
+
+func TestHostAnnounceProtocolVersionAndCapabilities(t *testing.T) {
+	signer, _ := auth.NewSigner(auth.SignerOptions{})
+	h := New(Options{
+		Signer: signer,
+		Broker: broker.NewMemoryBroker("node-rpcv1"),
+	})
+	defer h.Close()
+
+	ctx := context.Background()
+	hConn, _ := dialTestPeer(t, h, PeerIdentity{Role: "host", OrgID: "org1", UserID: "u1", HostID: "host_rpc_01", PeerID: "host"})
+	_, _, _ = hConn.ReadMessage() // relay/ready
+	mConn, _ := dialTestPeer(t, h, PeerIdentity{Role: "mobile", OrgID: "org1", UserID: "u1", HostID: "host_rpc_01", PeerID: "m_rpc_1"})
+	_, _, _ = mConn.ReadMessage() // relay/host_ready
+	_, _, _ = hConn.ReadMessage() // relay/peer_joined
+
+	// Announce valid protocolVersion + >32 capabilities + invalid keys + false boolean value
+	caps := map[string]bool{"bad key": true, "a0_false": false, "pa": true, "explicitDirectory": true}
+	for i := 0; i < 40; i++ {
+		caps["k"+string(rune('a'+(i/26)))+string(rune('a'+(i%26)))] = i%2 == 0
+	}
+	announce, _ := json.Marshal(map[string]any{
+		"type":            "relay/announce",
+		"protocolVersion": 1,
+		"capabilities":    caps,
+		"hostName":        "RPC v1 Mac",
+	})
+	if err := hConn.WriteMessage(websocket.TextMessage, announce); err != nil {
+		t.Fatalf("write announce: %v", err)
+	}
+
+	_ = mConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, updatedRaw, err := mConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read relay/host_updated: %v", err)
+	}
+	var updated struct {
+		Type string          `json:"type"`
+		Host broker.HostMeta `json:"host"`
+	}
+	if err := json.Unmarshal(updatedRaw, &updated); err != nil {
+		t.Fatalf("unmarshal host_updated: %v", err)
+	}
+	if updated.Type != "relay/host_updated" || updated.Host.ProtocolVersion != 1 {
+		t.Fatalf("expected relay/host_updated with protocolVersion=1, got %+v", updated)
+	}
+	if len(updated.Host.Capabilities) != 32 {
+		t.Fatalf("expected capabilities deterministically capped at 32, got %d", len(updated.Host.Capabilities))
+	}
+	if val, present := updated.Host.Capabilities["a0_false"]; !present || val {
+		t.Fatalf("expected false capability value preserved in JSON, got present=%v val=%v", present, val)
+	}
+	if _, leaked := updated.Host.Capabilities["bad key"]; leaked {
+		t.Fatalf("expected invalid capability key filtered out")
+	}
+
+	// Invalid protocolVersion, invalid-only capabilities, non-bool capabilities, null, and oversized capabilities MUST NOT clobber existing state
+	oversized := make(map[string]bool, 600)
+	for i := 0; i < 600; i++ {
+		oversized["cap_key_padding_0123456789_"+string(rune('a'+(i/26)%26))+string(rune('a'+i%26))+string(rune('0'+i%10))] = true
+	}
+	for _, badPayload := range []map[string]any{
+		{"type": "relay/announce", "protocolVersion": 99999, "capabilities": map[string]bool{"bad key": true}},
+		{"type": "relay/announce", "capabilities": map[string]string{"pa": "yes"}},
+		{"type": "relay/announce", "capabilities": nil},
+		{"type": "relay/announce", "capabilities": oversized},
+	} {
+		raw, _ := json.Marshal(badPayload)
+		if err := hConn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			t.Fatalf("write bad announce: %v", err)
+		}
+		_ = mConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := mConn.ReadMessage(); err != nil {
+			t.Fatalf("read after bad announce: %v", err)
+		}
+	}
+
+	status := h.StatusForScope(ctx, "org1", "u1")
+	if len(status.Hosts) != 1 || status.Hosts[0].ProtocolVersion != 1 || len(status.Hosts[0].Capabilities) != 32 {
+		t.Fatalf("expected protocolVersion=1 and 32 capabilities preserved after invalid announces, got %+v", status.Hosts)
+	}
+
+	// Clone deep-copies Capabilities without aliasing (both populated and empty non-nil maps)
+	cloned := status.Hosts[0].Clone()
+	cloned.Capabilities["mutated"] = true
+	if status.Hosts[0].Capabilities["mutated"] {
+		t.Fatal("HostMeta.Clone() aliased populated Capabilities map")
+	}
+	emptyOrig := broker.HostMeta{HostID: "h_empty", Capabilities: map[string]bool{}}
+	emptyClone := emptyOrig.Clone()
+	if emptyClone.Capabilities != nil {
+		t.Fatalf("expected Clone() to normalize empty map to nil, got %#v", emptyClone.Capabilities)
+	}
+
+	// Legacy host omitting protocolVersion and capabilities omits both JSON keys cleanly
+	legacyHost, _ := dialTestPeer(t, h, PeerIdentity{Role: "host", OrgID: "org1", UserID: "u_legacy", HostID: "host_legacy_01", PeerID: "host"})
+	_, _, _ = legacyHost.ReadMessage()
+	legacyAnnounce, _ := json.Marshal(map[string]any{"type": "relay/announce", "hostName": "Legacy Mac"})
+	if err := legacyHost.WriteMessage(websocket.TextMessage, legacyAnnounce); err != nil {
+		t.Fatalf("write legacy announce: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	legacyStatus := h.StatusForScope(ctx, "org1", "u_legacy")
+	legacyJSON, _ := json.Marshal(legacyStatus.Hosts[0])
+	if strings.Contains(string(legacyJSON), "protocolVersion") || strings.Contains(string(legacyJSON), "capabilities") {
+		t.Fatalf("expected legacy host JSON to omit protocolVersion/capabilities, got %s", string(legacyJSON))
+	}
+}
