@@ -361,6 +361,8 @@ func TestPhaseB_StrictOrgIsolationAndStrategyAAnnounce(t *testing.T) {
 	_ = readJSONFrame(t, hConn) // relay/ready
 	announce, _ := json.Marshal(map[string]any{
 		"type":               "relay/announce",
+		"protocolVersion":    1,
+		"capabilities":       map[string]bool{"pa": true, "explicitDirectory": true, "messageIdempotency": true, " bad key ": true},
 		"hostName":           "Alpha Mac",
 		"platform":           "darwin",
 		"source":             "engine",
@@ -376,7 +378,7 @@ func TestPhaseB_StrictOrgIsolationAndStrategyAAnnounce(t *testing.T) {
 	}
 	time.Sleep(40 * time.Millisecond)
 
-	// 1. org_alpha sees the host with Strategy A fields
+	// 1. org_alpha sees the host with Strategy A + RPC v1 protocolVersion/capabilities fields
 	alphaStatus := getHostsStatus(t, env.httpSrv.URL, alphaMob.Ticket)
 	if !alphaStatus.Online || len(alphaStatus.Hosts) != 1 {
 		t.Fatalf("expected org_alpha to see 1 host, got %+v", alphaStatus)
@@ -384,6 +386,12 @@ func TestPhaseB_StrictOrgIsolationAndStrategyAAnnounce(t *testing.T) {
 	gotMeta := alphaStatus.Hosts[0]
 	if gotMeta.Brand != "sayreason" || gotMeta.OwnerEpoch == nil || *gotMeta.OwnerEpoch != 7 || gotMeta.OwnerPid == nil || *gotMeta.OwnerPid != 4242 || len(gotMeta.SupportedModes) != 2 {
 		t.Fatalf("Strategy A HostMeta fields lost: %+v", gotMeta)
+	}
+	if gotMeta.ProtocolVersion != 1 || !gotMeta.Capabilities["pa"] || !gotMeta.Capabilities["explicitDirectory"] || !gotMeta.Capabilities["messageIdempotency"] {
+		t.Fatalf("RPC v1 protocolVersion/capabilities lost: %+v", gotMeta)
+	}
+	if _, leaked := gotMeta.Capabilities[" bad key "]; leaked {
+		t.Fatalf("invalid capability key should have been filtered out: %+v", gotMeta.Capabilities)
 	}
 
 	// 2. org_beta (SAME sub="u_shared"!) MUST see 0 hosts and get 404 connecting to host_alpha_01

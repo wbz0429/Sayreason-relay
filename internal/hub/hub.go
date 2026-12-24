@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,8 +23,9 @@ import (
 )
 
 var (
-	hostIDRe    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{6,96}$`)
-	sessionIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	hostIDRe        = regexp.MustCompile(`^[A-Za-z0-9_.:-]{6,96}$`)
+	sessionIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	capabilityKeyRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 )
 
 type StatusResponse struct {
@@ -722,6 +724,46 @@ func (h *Hub) handleReauth(peer *Peer, ticket string) {
 
 func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
 	scopeKey := broker.TenantScope(peer.orgID, peer.userID)
+
+	// Parse and validate announce fields BEFORE acquiring the global Hub write lock
+	// so malicious or oversized payloads cannot stall unrelated tenants.
+	hostName, hasHostName := parseClampedString(raw["hostName"], 120, false)
+	platform, hasPlatform := parseClampedString(raw["platform"], 40, false)
+	source, hasSource := parseClampedString(raw["source"], 40, false)
+	brand, hasBrand := "", false
+	if v, ok := parseClampedString(raw["brand"], 24, false); ok {
+		low := strings.ToLower(v)
+		if low == "dfcode" || low == "sayreason" {
+			brand = low
+			hasBrand = true
+		}
+	}
+	engineVersion, hasEngineVersion := parseClampedString(raw["engineVersion"], 64, true)
+	protocolVersion, hasProtocolVersion := 0, false
+	if v, ok := parseOptionalIntField(raw["protocolVersion"]); ok && v > 0 && v <= 1000 {
+		protocolVersion = v
+		hasProtocolVersion = true
+	}
+	caps, hasCaps := parseCapabilitiesField(raw["capabilities"], 32)
+	rawSid, hasAssistantSid := raw["assistantSessionId"]
+	var assistantSid *string
+	if hasAssistantSid {
+		assistantSid = parseOptionalSessionID(rawSid)
+	}
+	ownsAssistant, hasOwnsAssistant := parseBoolField(raw["ownsAssistant"])
+	var ownerEpoch *int64
+	if v, ok := parseOptionalInt64Field(raw["ownerEpoch"]); ok && v >= 0 {
+		val := v
+		ownerEpoch = &val
+	}
+	var ownerPid *int
+	if v, ok := parseOptionalIntField(raw["ownerPid"]); ok && v > 0 {
+		val := v
+		ownerPid = &val
+	}
+	feishuCoexist, hasFeishuCoexist := parseBoolField(raw["feishuCoexist"])
+	modes, hasModes := parseStringListField(raw["supportedModes"], 8, 32)
+
 	var next broker.HostMeta
 	var mobiles []*Peer
 	var hasRemote bool
@@ -745,46 +787,47 @@ func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
 	}
 
 	next = room.meta.Clone()
-	if v, ok := parseClampedString(raw["hostName"], 120, false); ok {
-		next.HostName = v
+	if hasHostName {
+		next.HostName = hostName
 	}
-	if v, ok := parseClampedString(raw["platform"], 40, false); ok {
-		next.Platform = v
+	if hasPlatform {
+		next.Platform = platform
 	}
-	if v, ok := parseClampedString(raw["source"], 40, false); ok {
-		next.Source = v
+	if hasSource {
+		next.Source = source
 	}
-	if v, ok := parseClampedString(raw["brand"], 24, false); ok {
-		low := strings.ToLower(v)
-		if low == "dfcode" || low == "sayreason" {
-			next.Brand = low
-		}
+	if hasBrand {
+		next.Brand = brand
 	}
-	if v, ok := parseClampedString(raw["engineVersion"], 64, true); ok {
-		next.EngineVersion = v
+	if hasEngineVersion {
+		next.EngineVersion = engineVersion
 	}
-	if rawSid, exists := raw["assistantSessionId"]; exists {
-		next.AssistantSessionID = parseOptionalSessionID(rawSid)
+	if hasProtocolVersion {
+		next.ProtocolVersion = protocolVersion
 	}
-	if v, ok := parseBoolField(raw["ownsAssistant"]); ok {
-		next.OwnsAssistant = v
+	if hasCaps {
+		next.Capabilities = caps
 	}
-	if v, ok := parseOptionalInt64Field(raw["ownerEpoch"]); ok && v >= 0 {
-		val := v
-		next.OwnerEpoch = &val
+	if hasAssistantSid {
+		next.AssistantSessionID = assistantSid
 	}
-	if v, ok := parseOptionalIntField(raw["ownerPid"]); ok && v > 0 {
-		val := v
-		next.OwnerPid = &val
+	if hasOwnsAssistant {
+		next.OwnsAssistant = ownsAssistant
 	}
-	if v, ok := parseBoolField(raw["feishuCoexist"]); ok {
-		next.FeishuCoexist = v
+	if ownerEpoch != nil {
+		next.OwnerEpoch = ownerEpoch
 	}
-	if modes, ok := parseStringListField(raw["supportedModes"], 8, 32); ok {
+	if ownerPid != nil {
+		next.OwnerPid = ownerPid
+	}
+	if hasFeishuCoexist {
+		next.FeishuCoexist = feishuCoexist
+	}
+	if hasModes {
 		next.SupportedModes = modes
 	}
 	next.UpdatedAt = h.nowFunc().UnixMilli()
-	room.meta = next
+	room.meta = next.Clone()
 
 	for _, mob := range room.mobiles {
 		mobiles = append(mobiles, mob)
@@ -1387,6 +1430,40 @@ func parseStringListField(raw json.RawMessage, maxItems, maxItemLen int) ([]stri
 		if len(out) >= maxItems {
 			break
 		}
+	}
+	return out, true
+}
+
+const maxCapabilitiesRawBytes = 8192
+
+func parseCapabilitiesField(raw json.RawMessage, maxItems int) (map[string]bool, bool) {
+	if len(raw) == 0 || len(raw) > maxCapabilitiesRawBytes || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, false
+	}
+	var rawMap map[string]bool
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return nil, false
+	}
+	if len(rawMap) == 0 {
+		return nil, true
+	}
+	keys := make([]string, 0, len(rawMap))
+	for k := range rawMap {
+		if !capabilityKeyRe.MatchString(k) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return nil, false
+	}
+	sort.Strings(keys)
+	out := make(map[string]bool, min(len(keys), maxItems))
+	for _, k := range keys {
+		if len(out) >= maxItems {
+			break
+		}
+		out[k] = rawMap[k]
 	}
 	return out, true
 }

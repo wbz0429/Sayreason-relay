@@ -229,11 +229,13 @@ func TestRedisBrokerCrossNodeRegistryAndPubSub(t *testing.T) {
 		t.Fatalf("b1 Subscribe failed: %v", err)
 	}
 
-	// Host registered on node-1 must be discoverable on node-2
+	// Host registered on node-1 must be discoverable on node-2 with ProtocolVersion + Capabilities (including false)
 	if err := b1.RegisterHost(ctx, "user_9", HostMeta{
-		HostID:        "eng_123456",
-		HostName:      "Workstation",
-		OwnsAssistant: true,
+		HostID:          "eng_123456",
+		HostName:        "Workstation",
+		ProtocolVersion: 1,
+		Capabilities:    map[string]bool{"pa": true, "explicitDirectory": true, "betaOnly": false},
+		OwnsAssistant:   true,
 	}); err != nil {
 		t.Fatalf("RegisterHost failed: %v", err)
 	}
@@ -241,6 +243,12 @@ func TestRedisBrokerCrossNodeRegistryAndPubSub(t *testing.T) {
 	hosts, err := b2.ListHosts(ctx, "user_9")
 	if err != nil || len(hosts) != 1 || hosts[0].NodeID != "node-1" || hosts[0].Meta.HostName != "Workstation" {
 		t.Fatalf("unexpected ListHosts on node-2: %+v err=%v", hosts, err)
+	}
+	if hosts[0].Meta.ProtocolVersion != 1 || !hosts[0].Meta.Capabilities["pa"] {
+		t.Fatalf("expected ProtocolVersion/Capabilities preserved in Redis ListHosts, got %+v", hosts[0].Meta)
+	}
+	if betaVal, ok := hosts[0].Meta.Capabilities["betaOnly"]; !ok || betaVal {
+		t.Fatalf("expected false capability value preserved in Redis ListHosts, got ok=%v val=%v", ok, betaVal)
 	}
 
 	// Unicast cross-node frame from node-1 to node-2

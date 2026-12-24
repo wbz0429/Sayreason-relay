@@ -16,24 +16,34 @@ func TenantScope(orgID, userID string) string {
 
 // HostMeta matches the AssistantHostMeta JSON contract shared with dfcode/sayreason engine and mobile.
 type HostMeta struct {
-	HostID             string   `json:"hostId"`
-	HostName           string   `json:"hostName"`
-	Platform           string   `json:"platform"`
-	Source             string   `json:"source"`
-	Brand              string   `json:"brand,omitempty"`
-	EngineVersion      string   `json:"engineVersion"`
-	AssistantSessionID *string  `json:"assistantSessionId"`
-	OwnsAssistant      bool     `json:"ownsAssistant"`
-	OwnerEpoch         *int64   `json:"ownerEpoch,omitempty"`
-	OwnerPid           *int     `json:"ownerPid,omitempty"`
-	FeishuCoexist      bool     `json:"feishuCoexist"`
-	SupportedModes     []string `json:"supportedModes,omitempty"`
-	ConnectedAt        int64    `json:"connectedAt"`
-	UpdatedAt          int64    `json:"updatedAt"`
+	HostID             string          `json:"hostId"`
+	HostName           string          `json:"hostName"`
+	Platform           string          `json:"platform"`
+	Source             string          `json:"source"`
+	Brand              string          `json:"brand,omitempty"`
+	EngineVersion      string          `json:"engineVersion"`
+	ProtocolVersion    int             `json:"protocolVersion,omitempty"`
+	Capabilities       map[string]bool `json:"capabilities,omitempty"`
+	AssistantSessionID *string         `json:"assistantSessionId"`
+	OwnsAssistant      bool            `json:"ownsAssistant"`
+	OwnerEpoch         *int64          `json:"ownerEpoch,omitempty"`
+	OwnerPid           *int            `json:"ownerPid,omitempty"`
+	FeishuCoexist      bool            `json:"feishuCoexist"`
+	SupportedModes     []string        `json:"supportedModes,omitempty"`
+	ConnectedAt        int64           `json:"connectedAt"`
+	UpdatedAt          int64           `json:"updatedAt"`
 }
 
 func (m HostMeta) Clone() HostMeta {
 	cp := m
+	if len(m.Capabilities) > 0 {
+		cp.Capabilities = make(map[string]bool, len(m.Capabilities))
+		for k, v := range m.Capabilities {
+			cp.Capabilities[k] = v
+		}
+	} else {
+		cp.Capabilities = nil
+	}
 	if m.AssistantSessionID != nil {
 		s := *m.AssistantSessionID
 		cp.AssistantSessionID = &s
@@ -79,14 +89,14 @@ type HostRecord struct {
 }
 
 const (
-	EventKindMobileToHost  = "mobile_frame"
-	EventKindHostToMobile  = "host_frame"
-	EventKindPeerJoined    = "peer_joined"
-	EventKindPeerLeft      = "peer_left"
-	EventKindClosePeer     = "close_peer"
-	EventKindHostUpdated   = "host_updated"
-	EventKindHostOffline   = "host_offline"
-	EventKindHostReplaced  = "host_replaced"
+	EventKindMobileToHost = "mobile_frame"
+	EventKindHostToMobile = "host_frame"
+	EventKindPeerJoined   = "peer_joined"
+	EventKindPeerLeft     = "peer_left"
+	EventKindClosePeer    = "close_peer"
+	EventKindHostUpdated  = "host_updated"
+	EventKindHostOffline  = "host_offline"
+	EventKindHostReplaced = "host_replaced"
 )
 
 type RelayEvent struct {
