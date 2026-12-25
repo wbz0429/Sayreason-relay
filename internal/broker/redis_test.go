@@ -288,6 +288,54 @@ func TestRedisBrokerCrossNodeRegistryAndPubSub(t *testing.T) {
 		t.Fatal("timed out waiting for cross-node RevocationEvent")
 	}
 
+	// Multi-node single-product policy-changed revocation MUST preserve Product, RevokedProductVersion, MinProductVersion!
+	minPV := 3
+	if err := b1.PublishRevocation(ctx, RevocationEvent{
+		OrgID:                 "org_alpha",
+		UserID:                "user_9",
+		Product:               "personalAgent",
+		RevokedProductVersion: 2,
+		MinProductVersion:     &minPV,
+		RevokedAtSec:          1800000000,
+		RevokedAtMs:           1800000000000,
+	}); err != nil {
+		t.Fatalf("PublishRevocation personalAgent failed: %v", err)
+	}
+	select {
+	case rev := <-node2Revokes:
+		if rev.OrgID != "org_alpha" || rev.UserID != "user_9" || rev.Product != "personalAgent" ||
+			rev.RevokedProductVersion != 2 || rev.MinProductVersion == nil || *rev.MinProductVersion != 3 ||
+			rev.MinAuthGeneration != nil {
+			t.Fatalf("cross-node product revocation corrupted: %+v", rev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cross-node product RevocationEvent")
+	}
+
+	// Foreign product on sso:policy-changed or sso:logout MUST be ignored (never turned into account-wide logout!),
+	// while remoteControl on sso:policy-changed IS delivered with Product="remoteControl" & MinProductVersion=5!
+	if _, err := b1.do(ctx, "PUBLISH", redisSSOPolicyChangedChannel,
+		`{"org_id":"org_alpha","sub":"user_9","product":"peerHub","product_version":2,"iat":1800000001}`); err != nil {
+		t.Fatalf("PUBLISH foreign peerHub failed: %v", err)
+	}
+	if _, err := b1.do(ctx, "PUBLISH", redisSSOLogoutChannel,
+		`{"org_id":"org_alpha","sub":"user_9","product":"knowledgeHub","product_version":2,"iat":1800000001}`); err != nil {
+		t.Fatalf("PUBLISH foreign knowledgeHub on sso:logout failed: %v", err)
+	}
+	if _, err := b1.do(ctx, "PUBLISH", redisSSOPolicyChangedChannel,
+		`{"org_id":"org_alpha","sub":"user_9","product":"remoteControl","product_version":4,"iat":1800000002}`); err != nil {
+		t.Fatalf("PUBLISH remoteControl failed: %v", err)
+	}
+	select {
+	case rev := <-node2Revokes:
+		if rev.OrgID != "org_alpha" || rev.UserID != "user_9" || rev.Product != "remoteControl" ||
+			rev.RevokedProductVersion != 4 || rev.MinProductVersion == nil || *rev.MinProductVersion != 5 {
+			t.Fatalf("expected remoteControl event (and foreign products dropped), got %+v", rev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for remoteControl sso:policy-changed event")
+	}
+
 	// Unregister host on node-1 removes it from node-2's view
 	if err := b1.UnregisterHost(ctx, "user_9", "eng_123456"); err != nil {
 		t.Fatalf("UnregisterHost failed: %v", err)

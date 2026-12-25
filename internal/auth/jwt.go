@@ -35,12 +35,21 @@ type TicketClaims struct {
 	Dev        string `json:"dev,omitempty"`
 	Role       string `json:"role"`
 	AG         int    `json:"ag"`
+	PV         int    `json:"pv,omitempty"`
+	RCV        int    `json:"rcv,omitempty"`
+	NoRC       bool   `json:"norc,omitempty"`
 	Name       string `json:"name,omitempty"`
 	IAT        int64  `json:"iat"`
 	AuthIAT    int64  `json:"aiat,omitempty"`
 	EXP        int64  `json:"exp"`
 	GraceUntil int64  `json:"gu,omitempty"`
 	JTI        string `json:"jti"`
+}
+
+// HasRemoteControl reports whether this ticket carries remoteControl privileges.
+// Pre-upgrade tickets omitting `norc` default to true so they fail safe on remoteControl revocation.
+func (c *TicketClaims) HasRemoteControl() bool {
+	return c != nil && !c.NoRC
 }
 
 // EffectiveAuthIAT returns the upstream IdP authentication timestamp (Admin JWT iat)

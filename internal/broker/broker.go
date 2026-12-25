@@ -114,13 +114,16 @@ type RelayEvent struct {
 }
 
 type RevocationEvent struct {
-	FromNode          string `json:"fromNode,omitempty"`
-	OrgID             string `json:"orgId,omitempty"`
-	UserID            string `json:"userId"`
-	DeviceID          string `json:"deviceId,omitempty"`
-	MinAuthGeneration *int   `json:"minAuthGeneration,omitempty"`
-	RevokedAtSec      int64  `json:"revokedAtSec,omitempty"`
-	RevokedAtMs       int64  `json:"revokedAtMs"`
+	FromNode              string `json:"fromNode,omitempty"`
+	OrgID                 string `json:"orgId,omitempty"`
+	UserID                string `json:"userId"`
+	DeviceID              string `json:"deviceId,omitempty"`
+	MinAuthGeneration     *int   `json:"minAuthGeneration,omitempty"`
+	Product               string `json:"product,omitempty"`
+	RevokedProductVersion int    `json:"revokedProductVersion,omitempty"`
+	MinProductVersion     *int   `json:"minProductVersion,omitempty"`
+	RevokedAtSec          int64  `json:"revokedAtSec,omitempty"`
+	RevokedAtMs           int64  `json:"revokedAtMs"`
 }
 
 // Broker abstracts single-node (MemoryBroker) and multi-node (RedisBroker) coordination.

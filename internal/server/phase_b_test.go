@@ -65,14 +65,28 @@ func newSSOTestEnv(t *testing.T, authMode, brand string, withMedia bool) *ssoTes
 			_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"bad legacy token"}}`))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"id":             parts[1],
 			"employeeId":     parts[2],
 			"orgId":          parts[3],
 			"name":           parts[4],
 			"authGeneration": 1,
-		})
+		}
+		if len(parts) >= 6 {
+			switch parts[5] {
+			case "no_pa":
+				resp["managed"] = true
+				resp["entitlements"] = map[string]any{"personalAgent": false, "remoteControl": false}
+				resp["capabilities"] = map[string]any{"studioRemoteBridge": false}
+			case "pv3":
+				resp["managed"] = true
+				resp["entitlements"] = map[string]any{"personalAgent": true, "remoteControl": true}
+				resp["capabilities"] = map[string]any{"studioRemoteBridge": true}
+				resp["productVersions"] = map[string]any{"personalAgent": 3, "remoteControl": 3}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	t.Cleanup(adminSrv.Close)
 
@@ -704,4 +718,369 @@ func getHostsStatus(t *testing.T, baseURL, ticket string) hub.StatusResponse {
 		t.Fatalf("decode /v1/hosts: %v", err)
 	}
 	return out
+}
+
+func TestPhaseB_PolicyChangedPersonalAgentAndRemoteControl(t *testing.T) {
+	env := newSSOTestEnv(t, config.AuthModeJWKSOnly, config.BrandSayreason, false)
+	now := time.Now().Unix()
+	policyEvent := auth.PolicyChangedEvent(env.issuer)
+
+	postPolicyChanged := func(tok string) (*http.Response, map[string]any) {
+		t.Helper()
+		form := url.Values{"logout_token": {tok}}.Encode()
+		req, _ := http.NewRequest(http.MethodPost, env.httpSrv.URL+"/v1/auth/backchannel-logout", strings.NewReader(form))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST backchannel-logout: %v", err)
+		}
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		return resp, out
+	}
+
+	mintWithPV := func(org, sub, role, scope, dev string, ag int, pv *int, iat int64) (*http.Response, ticketResponse) {
+		t.Helper()
+		claims := map[string]any{
+			"iss":          env.issuer,
+			"aud":          "assistant-relay",
+			"sub":          sub,
+			"org_id":       org,
+			"device_id":    dev,
+			"auth_gen":     ag,
+			"scope":        scope,
+			"entitlements": map[string]any{"personalAgent": true},
+			"iat":          iat,
+			"exp":          iat + 900,
+		}
+		if pv != nil {
+			claims["product_version"] = *pv
+		}
+		tok := env.signAdminJWT(t, "JWT", claims)
+		return env.exchangeSSO(t, "/v1/session", role, tok, false)
+	}
+
+	pv1, pv2, pv3 := 1, 2, 3
+
+	// 1. Connect org_a/u_1 host (pv=1), org_a/u_1 mobile (pre-adoption omitted pv), and org_b/u_1 host (pv=1).
+	rHostA, tHostA := mintWithPV("org_a", "u_1", "host", "assistant:host", "dev_h1", 1, &pv1, now)
+	if rHostA.StatusCode != http.StatusOK {
+		t.Fatalf("mint hostA failed: %d", rHostA.StatusCode)
+	}
+	rMobPre, tMobPre := mintWithPV("org_a", "u_1", "mobile", "assistant:mobile", "dev_m1", 1, nil, now)
+	if rMobPre.StatusCode != http.StatusOK {
+		t.Fatalf("mint mobPre failed: %d", rMobPre.StatusCode)
+	}
+	rHostB, tHostB := mintWithPV("org_b", "u_1", "host", "assistant:host", "dev_hb", 1, &pv1, now)
+	if rHostB.StatusCode != http.StatusOK {
+		t.Fatalf("mint hostB failed: %d", rHostB.StatusCode)
+	}
+
+	cHostA := env.mustDialHost(t, "host_pa_a1", tHostA.Ticket)
+	defer cHostA.Close()
+	_ = readJSONFrame(t, cHostA)
+
+	cMobPre, respMob, err := env.dialWS(t, "role=mobile&hostId=host_pa_a1", tMobPre.Ticket)
+	if err != nil {
+		t.Fatalf("dial mobPre failed (%v): %v", respMob, err)
+	}
+	defer cMobPre.Close()
+	_ = readJSONFrame(t, cMobPre) // relay/host_ready
+	_ = readJSONFrame(t, cHostA)  // relay/peer_joined
+
+	cHostB := env.mustDialHost(t, "host_pa_b1", tHostB.Ticket)
+	defer cHostB.Close()
+	_ = readJSONFrame(t, cHostB)
+
+	// 2. Dispatch policy-changed(product="personalAgent", product_version=2) for org_a/u_1.
+	paRevokeTok := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss":             env.issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_1",
+		"org_id":          "org_a",
+		"jti":             "revoke_pa_v2",
+		"product":         auth.ProductPersonalAgent,
+		"product_version": 2,
+		"reason":          "product_revoked",
+		"events":          map[string]any{policyEvent: map[string]any{}},
+		"iat":             now,
+		"exp":             now + 120,
+	})
+	t0 := time.Now()
+	resp, out := postPolicyChanged(paRevokeTok)
+	if resp.StatusCode != http.StatusOK || out["mode"] != "product" || out["product"] != auth.ProductPersonalAgent ||
+		out["minProductVersion"] != float64(3) || out["closedConnections"] != float64(2) {
+		t.Fatalf("unexpected policy-changed response: status=%d body=%+v", resp.StatusCode, out)
+	}
+
+	// Both org_a sockets (pv=1 host + pre-adoption mobile) close with 4401 within <1s!
+	for name, conn := range map[string]*websocket.Conn{"hostA": cHostA, "mobPre": cMobPre} {
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		_, _, closeErr := conn.ReadMessage()
+		if closeErr == nil || !websocket.IsCloseError(closeErr, hub.CloseCodeRevoked) {
+			t.Fatalf("expected %s closed with 4401, got %v", name, closeErr)
+		}
+	}
+	if time.Since(t0) >= 3*time.Second {
+		t.Fatalf("expected prompt revocation latency, took %v", time.Since(t0))
+	}
+
+	// org_b host (same sub!) stays completely untouched!
+	_ = cHostB.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":111}`))
+	if frame := readJSONFrame(t, cHostB); frame["type"] != "relay/pong" {
+		t.Fatalf("org_b should survive org_a policy-changed, got %+v", frame)
+	}
+
+	// Old pv=1, pre-adoption (nil), and revoked pv=2 JWTs are all rejected on /v1/session (401); old ticket rejected on /v1/hosts!
+	for _, pv := range []*int{&pv1, nil, &pv2} {
+		rStale, _ := mintWithPV("org_a", "u_1", "host", "assistant:host", "dev_h1", 1, pv, now)
+		if rStale.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected stale pv=%v rejected 401, got %d", pv, rStale.StatusCode)
+		}
+	}
+	oldHostsReq, _ := http.NewRequest(http.MethodGet, env.httpSrv.URL+"/v1/hosts", nil)
+	oldHostsReq.Header.Set("Authorization", "Bearer "+tHostA.Ticket)
+	oldHostsResp, _ := http.DefaultClient.Do(oldHostsReq)
+	_ = oldHostsResp.Body.Close()
+	if oldHostsResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected old pv=1 ticket rejected on /v1/hosts, got %d", oldHostsResp.StatusCode)
+	}
+
+	// 3. Re-grant personalAgent (pv=3, same auth_gen=1!) immediately works!
+	rHostA3, tHostA3 := mintWithPV("org_a", "u_1", "host", "assistant:host", "dev_h1", 1, &pv3, now)
+	if rHostA3.StatusCode != http.StatusOK || tHostA3.Ticket == "" {
+		t.Fatalf("expected re-granted pv=3 to succeed immediately, got %d", rHostA3.StatusCode)
+	}
+	cHostA3 := env.mustDialHost(t, "host_pa_a3", tHostA3.Ticket)
+	defer cHostA3.Close()
+	_ = readJSONFrame(t, cHostA3)
+
+	// 4. Replays (same JTI and resigned new JTI with v=2) are idempotent no-ops (with minProductVersion) and NEVER kill pv=3!
+	rSame, outSame := postPolicyChanged(paRevokeTok)
+	if rSame.StatusCode != http.StatusOK || outSame["idempotent"] != true || outSame["minProductVersion"] != float64(3) {
+		t.Fatalf("expected same-jti retry idempotent with minProductVersion=3, got %d %+v", rSame.StatusCode, outSame)
+	}
+	paRetryNewJTI := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss":             env.issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_1",
+		"org_id":          "org_a",
+		"jti":             "revoke_pa_v2_retry",
+		"product":         auth.ProductPersonalAgent,
+		"product_version": 2,
+		"events":          map[string]any{policyEvent: map[string]any{}},
+		"iat":             now,
+	})
+	rNewJTI, outNewJTI := postPolicyChanged(paRetryNewJTI)
+	if rNewJTI.StatusCode != http.StatusOK || outNewJTI["idempotent"] != true || outNewJTI["minProductVersion"] != float64(3) {
+		t.Fatalf("expected new-jti retry idempotent, got %d %+v", rNewJTI.StatusCode, outNewJTI)
+	}
+	_ = cHostA3.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":222}`))
+	if frame := readJSONFrame(t, cHostA3); frame["type"] != "relay/pong" {
+		t.Fatalf("expected pv=3 host alive after retries, got %+v", frame)
+	}
+
+	// 5. relay/reauth MUST reject product_version downgrade (pv=3 -> pv=1) AND close socket with 4401!
+	downgradeTicket, _, _, _ := env.signer.Sign(auth.TicketClaims{
+		Sub: "u_1", Org: "org_a", Dev: "dev_h1", Role: "host", AG: 1, PV: 1,
+	}, time.Hour)
+	reauthFrame, _ := json.Marshal(map[string]any{"type": "relay/reauth", "ticket": downgradeTicket})
+	_ = cHostA3.WriteMessage(websocket.TextMessage, reauthFrame)
+	errFrame := readJSONFrame(t, cHostA3)
+	if errFrame["type"] != "relay/reauth_error" || errFrame["code"] != "IDENTITY_MISMATCH" {
+		t.Fatalf("expected pv downgrade reauth rejected IDENTITY_MISMATCH, got %+v", errFrame)
+	}
+	_ = cHostA3.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := cHostA3.ReadMessage(); err == nil || !websocket.IsCloseError(err, hub.CloseCodeRevoked) {
+		t.Fatalf("expected cHostA3 closed with 4401 after reauth mismatch, got %v", err)
+	}
+
+	// 5b. relay/reauth UPGRADE (pv=1 -> pv=3) lets live socket survive a delayed policy-changed(v=2)!
+	rUp1, tUp1 := mintWithPV("org_a", "u_upgrade", "host", "assistant:host", "dev_up", 1, &pv1, now)
+	rUp3, tUp3 := mintWithPV("org_a", "u_upgrade", "host", "assistant:host", "dev_up", 1, &pv3, now)
+	if rUp1.StatusCode != http.StatusOK || rUp3.StatusCode != http.StatusOK {
+		t.Fatalf("upgrade mint failed: %d %d", rUp1.StatusCode, rUp3.StatusCode)
+	}
+	cUp := env.mustDialHost(t, "host_upgrade_1", tUp1.Ticket)
+	defer cUp.Close()
+	_ = readJSONFrame(t, cUp)
+	upReauth, _ := json.Marshal(map[string]any{"type": "relay/reauth", "ticket": tUp3.Ticket})
+	_ = cUp.WriteMessage(websocket.TextMessage, upReauth)
+	if okFrame := readJSONFrame(t, cUp); okFrame["type"] != "relay/reauth_ok" {
+		t.Fatalf("expected relay/reauth_ok on pv upgrade, got %+v", okFrame)
+	}
+	upRevoke := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss": env.issuer, "aud": "assistant-relay", "sub": "u_upgrade", "org_id": "org_a",
+		"jti": "revoke_up_v2", "product": auth.ProductPersonalAgent, "product_version": 2,
+		"events": map[string]any{policyEvent: map[string]any{}}, "iat": now,
+	})
+	rUpRev, outUpRev := postPolicyChanged(upRevoke)
+	if rUpRev.StatusCode != http.StatusOK || outUpRev["closedConnections"] != float64(0) {
+		t.Fatalf("expected upgraded socket spared from delayed v=2 revoke, got %d %+v", rUpRev.StatusCode, outUpRev)
+	}
+	_ = cUp.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":299}`))
+	if frame := readJSONFrame(t, cUp); frame["type"] != "relay/pong" {
+		t.Fatalf("expected upgraded socket still alive, got %+v", frame)
+	}
+
+	// 6. Delayed webhook race: user has pv=1 AND pv=3 both live when policy-changed(v=2) arrives -> ONLY pv=1 kicked!
+	rDelay1, tDelay1 := mintWithPV("org_a", "u_delay_pv", "host", "assistant:host", "dev_d1", 1, &pv1, now)
+	rDelay3, tDelay3 := mintWithPV("org_a", "u_delay_pv", "host", "assistant:host", "dev_d3", 1, &pv3, now)
+	if rDelay1.StatusCode != http.StatusOK || rDelay3.StatusCode != http.StatusOK {
+		t.Fatalf("delayed race mint failed: %d %d", rDelay1.StatusCode, rDelay3.StatusCode)
+	}
+	cDelay1 := env.mustDialHost(t, "host_delay_pv1", tDelay1.Ticket)
+	defer cDelay1.Close()
+	_ = readJSONFrame(t, cDelay1)
+	cDelay3 := env.mustDialHost(t, "host_delay_pv3", tDelay3.Ticket)
+	defer cDelay3.Close()
+	_ = readJSONFrame(t, cDelay3)
+
+	delayedRevoke := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss":             env.issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_delay_pv",
+		"org_id":          "org_a",
+		"jti":             "revoke_delay_pv2",
+		"product":         auth.ProductPersonalAgent,
+		"product_version": 2,
+		"events":          map[string]any{policyEvent: map[string]any{}},
+		"iat":             now,
+	})
+	rDel, outDel := postPolicyChanged(delayedRevoke)
+	if rDel.StatusCode != http.StatusOK || outDel["closedConnections"] != float64(1) {
+		t.Fatalf("expected only pv=1 closed in delayed race, got %d %+v", rDel.StatusCode, outDel)
+	}
+	_ = cDelay1.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := cDelay1.ReadMessage(); err == nil || !websocket.IsCloseError(err, hub.CloseCodeRevoked) {
+		t.Fatalf("expected pv=1 closed with 4401, got %v", err)
+	}
+	_ = cDelay3.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":333}`))
+	if frame := readJSONFrame(t, cDelay3); frame["type"] != "relay/pong" {
+		t.Fatalf("expected pv=3 alive after delayed v=2 webhook, got %+v", frame)
+	}
+
+	// 7. remoteControl policy-changed uses Admin PR #7's remote_control_version + entitlements.remoteControl:
+	// kicks rcv=1 host, SPARES personalAgent-only (entitlements.remoteControl=false) host, and allows same-second
+	// re-grant (rcv=3, unchanged personalAgent pv=1) even when delayed webhook carries newer iat!
+	mintRC := func(dev string, hasRC bool, rcv *int, iat int64) (*http.Response, ticketResponse) {
+		claims := map[string]any{
+			"iss":             env.issuer,
+			"aud":             "assistant-relay",
+			"sub":             "u_rc",
+			"org_id":          "org_a",
+			"device_id":       dev,
+			"auth_gen":        1,
+			"product_version": 1,
+			"scope":           "assistant:host",
+			"entitlements":    map[string]any{"personalAgent": true, "remoteControl": hasRC},
+			"iat":             iat,
+			"exp":             iat + 900,
+		}
+		if rcv != nil {
+			claims["remote_control_version"] = *rcv
+		}
+		return env.exchangeSSO(t, "/v1/session", "host", env.signAdminJWT(t, "JWT", claims), false)
+	}
+	rRC, tRC := mintRC("dev_rc", true, &pv1, now)
+	rPAOnly, tPAOnly := mintRC("dev_pa_only", false, nil, now)
+	if rRC.StatusCode != http.StatusOK || rPAOnly.StatusCode != http.StatusOK {
+		t.Fatalf("mint u_rc failed: rc=%d paOnly=%d", rRC.StatusCode, rPAOnly.StatusCode)
+	}
+	cRC := env.mustDialHost(t, "host_rc_1", tRC.Ticket)
+	defer cRC.Close()
+	_ = readJSONFrame(t, cRC)
+	cPAOnly := env.mustDialHost(t, "host_pa_only_1", tPAOnly.Ticket)
+	defer cPAOnly.Close()
+	_ = readJSONFrame(t, cPAOnly)
+
+	rcRevokeTok := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss":             env.issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_rc",
+		"org_id":          "org_a",
+		"jti":             "revoke_rc_v2",
+		"product":         auth.ProductRemoteControl,
+		"product_version": 2,
+		"events":          map[string]any{policyEvent: map[string]any{}},
+		"iat":             now,
+	})
+	rRCRev, outRCRev := postPolicyChanged(rcRevokeTok)
+	if rRCRev.StatusCode != http.StatusOK || outRCRev["mode"] != "product" || outRCRev["product"] != auth.ProductRemoteControl ||
+		outRCRev["minProductVersion"] != float64(3) || outRCRev["closedConnections"] != float64(1) {
+		t.Fatalf("unexpected remoteControl revocation response: %d %+v", rRCRev.StatusCode, outRCRev)
+	}
+	_ = cRC.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := cRC.ReadMessage(); err == nil || !websocket.IsCloseError(err, hub.CloseCodeRevoked) {
+		t.Fatalf("expected remoteControl host closed with 4401, got %v", err)
+	}
+	// personalAgent-only host MUST survive remoteControl revocation untouched!
+	_ = cPAOnly.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":440}`))
+	if frame := readJSONFrame(t, cPAOnly); frame["type"] != "relay/pong" {
+		t.Fatalf("expected PA-only host alive after remoteControl revocation, got %+v", frame)
+	}
+	// Same-second re-grant (remote_control_version=3, iat=now, unchanged personalAgent pv=1) MUST succeed immediately!
+	rRCFresh, tRCFresh := mintRC("dev_rc", true, &pv3, now)
+	if rRCFresh.StatusCode != http.StatusOK || tRCFresh.Ticket == "" {
+		t.Fatalf("expected same-second remoteControl re-grant (rcv=3, pv=1) to succeed, got %d", rRCFresh.StatusCode)
+	}
+	cRCFresh := env.mustDialHost(t, "host_rc_2", tRCFresh.Ticket)
+	defer cRCFresh.Close()
+	_ = readJSONFrame(t, cRCFresh)
+
+	// Retried remoteControl (same version=2, new jti, later iat) stays idempotent and spares cRCFresh!
+	rcRetryTok := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss":             env.issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_rc",
+		"org_id":          "org_a",
+		"jti":             "revoke_rc_v2_retry",
+		"product":         auth.ProductRemoteControl,
+		"product_version": 2,
+		"events":          map[string]any{policyEvent: map[string]any{}},
+		"iat":             now + 5,
+	})
+	rRCRetry, outRCRetry := postPolicyChanged(rcRetryTok)
+	if rRCRetry.StatusCode != http.StatusOK || outRCRetry["idempotent"] != true {
+		t.Fatalf("expected remoteControl retry idempotent, got %d %+v", rRCRetry.StatusCode, outRCRetry)
+	}
+	_ = cRCFresh.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":444}`))
+	if frame := readJSONFrame(t, cRCFresh); frame["type"] != "relay/pong" {
+		t.Fatalf("expected fresh remoteControl session alive after retry, got %+v", frame)
+	}
+
+	// 8. hybrid AdminGuard enforces entitlements.personalAgent / capabilities.studioRemoteBridge (403)
+	// AND accepts productVersions.personalAgent >= minPV after re-grant!
+	hyb := newSSOTestEnv(t, config.AuthModeHybrid, config.BrandSayreason, false)
+	rNoPA, _ := hyb.exchangeSSO(t, "/v1/ticket", "host", "legacy:u_hyb_1:E1:org_a:NoPA:no_pa", true)
+	if rNoPA.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected hybrid AdminGuard to reject entitlements.personalAgent=false with 403, got %d", rNoPA.StatusCode)
+	}
+	hyb.revocations.RevokeProductWithOrgAt("org_a", "u_hyb_1", auth.ProductPersonalAgent, 2, now)
+	rOldHyb, _ := hyb.exchangeSSO(t, "/v1/ticket", "host", "legacy:u_hyb_1:E1:org_a:Old", true)
+	if rOldHyb.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected unversioned hybrid proof rejected 401 while revoked, got %d", rOldHyb.StatusCode)
+	}
+	rPV3Hyb, tPV3Hyb := hyb.exchangeSSO(t, "/v1/ticket", "host", "legacy:u_hyb_1:E1:org_a:Regranted:pv3", true)
+	if rPV3Hyb.StatusCode != http.StatusOK || tPV3Hyb.Ticket == "" {
+		t.Fatalf("expected hybrid AdminGuard with productVersions.personalAgent=3 to succeed, got %d", rPV3Hyb.StatusCode)
+	}
+
+	// 9. Foreign product (peerHub) rejected with 400 INVALID_LOGOUT_TOKEN.
+	foreignTok := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss":             env.issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_rc",
+		"org_id":          "org_a",
+		"jti":             "revoke_foreign_peerhub",
+		"product":         "peerHub",
+		"product_version": 2,
+		"events":          map[string]any{policyEvent: map[string]any{}},
+		"iat":             now,
+	})
+	rForeign, _ := postPolicyChanged(foreignTok)
+	if rForeign.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected foreign product rejected 400, got %d", rForeign.StatusCode)
+	}
 }

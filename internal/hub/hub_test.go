@@ -288,3 +288,86 @@ func TestHostAnnounceProtocolVersionAndCapabilities(t *testing.T) {
 		t.Fatalf("expected legacy host JSON to omit protocolVersion/capabilities, got %s", string(legacyJSON))
 	}
 }
+
+func TestHubBrokerProductRevocationAndMobileCloseCodeOrder(t *testing.T) {
+	revocations := auth.NewRevocationStore(time.Hour, nil)
+	brk := broker.NewMemoryBroker("node-1")
+	h := New(Options{
+		Revocations: revocations,
+		Broker:      brk,
+	})
+	defer h.Close()
+
+	// Host (pv=1, rcv=1) + Mobile (pv=1, rcv=1) + PA-only Host (pv=1, NoRemoteControl=true) + re-granted Host (pv=3, rcv=3).
+	hConn1, _ := dialTestPeer(t, h, PeerIdentity{
+		Role: "host", OrgID: "org1", UserID: "u1", HostID: "host_brk_1", PeerID: "host",
+		AuthGeneration: 1, ProductVersion: 1, RemoteControlVersion: 1,
+	})
+	_, _, _ = hConn1.ReadMessage() // relay/ready
+
+	mConn1, _ := dialTestPeer(t, h, PeerIdentity{
+		Role: "mobile", OrgID: "org1", UserID: "u1", HostID: "host_brk_1", PeerID: "m_brk_1",
+		AuthGeneration: 1, ProductVersion: 1, RemoteControlVersion: 1,
+	})
+	_, _, _ = mConn1.ReadMessage() // relay/host_ready
+	_, _, _ = hConn1.ReadMessage() // relay/peer_joined
+
+	hPAOnly, _ := dialTestPeer(t, h, PeerIdentity{
+		Role: "host", OrgID: "org1", UserID: "u1", HostID: "host_brk_pa", PeerID: "host",
+		AuthGeneration: 1, ProductVersion: 1, NoRemoteControl: true,
+	})
+	_, _, _ = hPAOnly.ReadMessage() // relay/ready
+
+	hConn3, _ := dialTestPeer(t, h, PeerIdentity{
+		Role: "host", OrgID: "org1", UserID: "u1", HostID: "host_brk_3", PeerID: "host",
+		AuthGeneration: 1, ProductVersion: 3, RemoteControlVersion: 3,
+	})
+	_, _, _ = hConn3.ReadMessage() // relay/ready
+
+	// 1. Cross-node remoteControl broker revocation (v=2) closes host_brk_1 & m_brk_1 with 4401 (mobile gets 4401, NOT 4001!),
+	// while sparing host_brk_pa (NoRemoteControl) and host_brk_3 (rcv=3)!
+	h.handleBrokerRevocation(broker.RevocationEvent{
+		OrgID:                 "org1",
+		UserID:                "u1",
+		Product:               auth.ProductRemoteControl,
+		RevokedProductVersion: 2,
+		RevokedAtSec:          time.Now().Unix(),
+	})
+
+	_ = mConn1.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := mConn1.ReadMessage(); err == nil || !websocket.IsCloseError(err, CloseCodeRevoked) {
+		t.Fatalf("expected mobile closed with 4401 (not 4001), got %v", err)
+	}
+	_ = hConn1.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := hConn1.ReadMessage(); err == nil || !websocket.IsCloseError(err, CloseCodeRevoked) {
+		t.Fatalf("expected host_brk_1 closed with 4401, got %v", err)
+	}
+	// host_brk_pa and host_brk_3 stay alive!
+	for name, conn := range map[string]*websocket.Conn{"paOnly": hPAOnly, "pv3": hConn3} {
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":1}`))
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		_, raw, err := conn.ReadMessage()
+		if err != nil || !strings.Contains(string(raw), "relay/pong") {
+			t.Fatalf("expected %s alive after remoteControl revocation, got raw=%q err=%v", name, string(raw), err)
+		}
+	}
+
+	// 2. Cross-node personalAgent broker revocation (v=2) closes host_brk_pa (pv=1) with 4401, while sparing host_brk_3 (pv=3)!
+	h.handleBrokerRevocation(broker.RevocationEvent{
+		OrgID:                 "org1",
+		UserID:                "u1",
+		Product:               auth.ProductPersonalAgent,
+		RevokedProductVersion: 2,
+		RevokedAtSec:          time.Now().Unix(),
+	})
+	_ = hPAOnly.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := hPAOnly.ReadMessage(); err == nil || !websocket.IsCloseError(err, CloseCodeRevoked) {
+		t.Fatalf("expected host_brk_pa closed with 4401, got %v", err)
+	}
+	_ = hConn3.WriteMessage(websocket.TextMessage, []byte(`{"type":"relay/ping","ts":2}`))
+	_ = hConn3.SetReadDeadline(time.Now().Add(time.Second))
+	_, raw3, err3 := hConn3.ReadMessage()
+	if err3 != nil || !strings.Contains(string(raw3), "relay/pong") {
+		t.Fatalf("expected host_brk_3 alive after personalAgent v=2 revocation, got raw=%q err=%v", string(raw3), err3)
+	}
+}

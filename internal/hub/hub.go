@@ -333,8 +333,8 @@ func (h *Hub) attachHost(peer *Peer) {
 
 	h.mu.Lock()
 	if h.opts.Revocations != nil {
-		dev, ag, iat := peer.AuthState()
-		if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+		dev, ag, pv, rcv, hasRC, iat := peer.AuthSnapshot()
+		if h.opts.Revocations.MatchesWithOrgProductAt(peer.orgID, peer.userID, dev, ag, pv, rcv, hasRC, iat) {
 			h.mu.Unlock()
 			peer.ForceClose(CloseCodeRevoked, "session revoked")
 			return
@@ -436,8 +436,8 @@ func (h *Hub) attachMobile(peer *Peer) {
 
 		h.mu.Lock()
 		if h.opts.Revocations != nil {
-			dev, ag, iat := peer.AuthState()
-			if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+			dev, ag, pv, rcv, hasRC, iat := peer.AuthSnapshot()
+			if h.opts.Revocations.MatchesWithOrgProductAt(peer.orgID, peer.userID, dev, ag, pv, rcv, hasRC, iat) {
 				h.mu.Unlock()
 				cancel()
 				peer.ForceClose(CloseCodeRevoked, "session revoked")
@@ -474,8 +474,8 @@ func (h *Hub) attachMobile(peer *Peer) {
 
 	h.mu.Lock()
 	if h.opts.Revocations != nil {
-		dev, ag, iat := peer.AuthState()
-		if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+		dev, ag, pv, rcv, hasRC, iat := peer.AuthSnapshot()
+		if h.opts.Revocations.MatchesWithOrgProductAt(peer.orgID, peer.userID, dev, ag, pv, rcv, hasRC, iat) {
 			h.mu.Unlock()
 			peer.ForceClose(CloseCodeRevoked, "session revoked")
 			return
@@ -690,13 +690,15 @@ func (h *Hub) handleReauth(peer *Peer, ticket string) {
 		peer.Send(errFrame)
 		return
 	}
-	peerDev, peerAG, _ := peer.AuthState()
+	peerDev, peerAG, peerPV, peerRCV, peerHasRC, _ := peer.AuthSnapshot()
+	newHasRC := claims.HasRemoteControl()
 	if claims.Sub != peer.userID || claims.Org != peer.orgID || claims.Role != peer.role ||
-		(peerDev != "" && claims.Dev != peerDev) || claims.AG < peerAG {
+		(peerDev != "" && claims.Dev != peerDev) || claims.AG < peerAG || claims.PV < peerPV ||
+		(peerHasRC && newHasRC && claims.RCV < peerRCV) {
 		errFrame, _ := json.Marshal(map[string]any{
 			"type":    "relay/reauth_error",
 			"code":    "IDENTITY_MISMATCH",
-			"message": "ticket subject, org, device, auth_gen, or role mismatch",
+			"message": "ticket subject, org, device, auth_gen, product_version, or role mismatch",
 		})
 		peer.Send(errFrame)
 		peer.CloseGraceful(CloseCodeRevoked, "reauth identity mismatch")
@@ -714,7 +716,7 @@ func (h *Hub) handleReauth(peer *Peer, ticket string) {
 	}
 
 	expiresAtMs := claims.EXP * 1000
-	peer.UpdateAuth(claims.Dev, claims.AG, claims.EffectiveAuthIAT(), expiresAtMs)
+	peer.UpdateAuth(claims.Dev, claims.AG, claims.PV, claims.RCV, newHasRC, claims.EffectiveAuthIAT(), expiresAtMs)
 	okFrame, _ := json.Marshal(map[string]any{
 		"type":      "relay/reauth_ok",
 		"expiresAt": expiresAtMs,
@@ -770,8 +772,8 @@ func (h *Hub) handleHostAnnounce(peer *Peer, raw map[string]json.RawMessage) {
 
 	h.mu.Lock()
 	if h.opts.Revocations != nil {
-		dev, ag, iat := peer.AuthState()
-		if h.opts.Revocations.MatchesWithOrgAt(peer.orgID, peer.userID, dev, ag, iat) {
+		dev, ag, pv, rcv, hasRC, iat := peer.AuthSnapshot()
+		if h.opts.Revocations.MatchesWithOrgProductAt(peer.orgID, peer.userID, dev, ag, pv, rcv, hasRC, iat) {
 			h.mu.Unlock()
 			peer.ForceClose(CloseCodeRevoked, "session revoked")
 			return
@@ -1026,8 +1028,10 @@ func (h *Hub) onPeerClose(peer *Peer) {
 }
 
 // RevokeLocal closes all locally attached sockets matching the revocation event with close code 4401.
+// Mobiles are closed BEFORE hosts so onPeerClose(host) cannot race ahead with 4001 (host offline).
 func (h *Hub) RevokeLocal(ev broker.RevocationEvent) int {
-	var toClose []*Peer
+	var mobilesToClose []*Peer
+	var hostsToClose []*Peer
 
 	h.mu.RLock()
 	for scopeKey := range h.scopesByUser[ev.UserID] {
@@ -1035,32 +1039,39 @@ func (h *Hub) RevokeLocal(ev broker.RevocationEvent) int {
 			if ev.OrgID != "" && room.orgID != "" && room.orgID != ev.OrgID {
 				continue
 			}
-			if room.host != nil {
-				dev, ag, iat := room.host.AuthState()
-				if auth.RuleMatchesWithOrgAt(room.host.orgID, ev.OrgID, room.host.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, iat, ev.RevokedAtSec) {
-					toClose = append(toClose, room.host)
+			for _, mob := range room.mobiles {
+				dev, ag, pv, rcv, hasRC, iat := mob.AuthSnapshot()
+				if auth.RuleMatchesWithOrgProductAt(mob.orgID, ev.OrgID, mob.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, pv, rcv, hasRC, ev.Product, ev.MinProductVersion, iat, ev.RevokedAtSec) {
+					mobilesToClose = append(mobilesToClose, mob)
 				}
 			}
-			for _, mob := range room.mobiles {
-				dev, ag, iat := mob.AuthState()
-				if auth.RuleMatchesWithOrgAt(mob.orgID, ev.OrgID, mob.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, iat, ev.RevokedAtSec) {
-					toClose = append(toClose, mob)
+			if room.host != nil {
+				dev, ag, pv, rcv, hasRC, iat := room.host.AuthSnapshot()
+				if auth.RuleMatchesWithOrgProductAt(room.host.orgID, ev.OrgID, room.host.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, pv, rcv, hasRC, ev.Product, ev.MinProductVersion, iat, ev.RevokedAtSec) {
+					hostsToClose = append(hostsToClose, room.host)
 				}
 			}
 		}
 	}
 	for _, mob := range h.orphanMobiles {
-		dev, ag, iat := mob.AuthState()
-		if auth.RuleMatchesWithOrgAt(mob.orgID, ev.OrgID, mob.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, iat, ev.RevokedAtSec) {
-			toClose = append(toClose, mob)
+		dev, ag, pv, rcv, hasRC, iat := mob.AuthSnapshot()
+		if auth.RuleMatchesWithOrgProductAt(mob.orgID, ev.OrgID, mob.userID, ev.UserID, dev, ev.DeviceID, ag, ev.MinAuthGeneration, pv, rcv, hasRC, ev.Product, ev.MinProductVersion, iat, ev.RevokedAtSec) {
+			mobilesToClose = append(mobilesToClose, mob)
 		}
 	}
 	h.mu.RUnlock()
 
-	for _, p := range toClose {
-		p.ForceClose(CloseCodeRevoked, "session revoked")
+	reason := "session revoked"
+	if ev.Product != "" {
+		reason = "product revoked"
 	}
-	return len(toClose)
+	for _, p := range mobilesToClose {
+		p.ForceClose(CloseCodeRevoked, reason)
+	}
+	for _, p := range hostsToClose {
+		p.ForceClose(CloseCodeRevoked, reason)
+	}
+	return len(mobilesToClose) + len(hostsToClose)
 }
 
 func (h *Hub) removeUserScopeLocked(userID, scopeKey string) {
@@ -1316,7 +1327,15 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 
 func (h *Hub) handleBrokerRevocation(ev broker.RevocationEvent) {
 	if h.opts.Revocations != nil {
-		if !h.opts.Revocations.RevokeWithOrgAt(ev.OrgID, ev.UserID, ev.DeviceID, ev.MinAuthGeneration, ev.RevokedAtSec) {
+		if ev.Product != "" {
+			advanced, minPV := h.opts.Revocations.RevokeProductWithOrgAt(ev.OrgID, ev.UserID, ev.Product, ev.RevokedProductVersion, ev.RevokedAtSec)
+			if !advanced {
+				return
+			}
+			if ev.MinProductVersion == nil && minPV != nil {
+				ev.MinProductVersion = minPV
+			}
+		} else if !h.opts.Revocations.RevokeWithOrgAt(ev.OrgID, ev.UserID, ev.DeviceID, ev.MinAuthGeneration, ev.RevokedAtSec) {
 			return
 		}
 	}

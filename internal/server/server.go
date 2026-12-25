@@ -166,7 +166,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	features := []string{"strategy-a", "org-isolation"}
 	if s.jwks != nil {
-		features = append(features, "jwks-sso", "backchannel-logout")
+		features = append(features, "jwks-sso", "backchannel-logout", "policy-changed")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -339,7 +339,7 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 			// Pass identity.IssuedAtSec verbatim (0 when Admin JWT omitted iat) so missing iat
 			// fails closed against active timestamp-scoped revocations, and stamp AuthIAT in
 			// Admin's clock domain so Relay clock skew or delayed webhooks cannot bypass logout.
-			if s.revocations.MatchesWithOrgAt(identity.OrgID, identity.UserID, identity.DeviceID, identity.AuthGeneration, identity.IssuedAtSec) {
+			if s.revocations.MatchesWithOrgProductAt(identity.OrgID, identity.UserID, identity.DeviceID, identity.AuthGeneration, identity.ProductVersion, identity.RemoteControlVersion, identity.HasRemoteControl, identity.IssuedAtSec) {
 				writeError(w, http.StatusUnauthorized, "TOKEN_REVOKED", "Session has been revoked")
 				return
 			}
@@ -350,6 +350,9 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 				Dev:     identity.DeviceID,
 				Role:    req.Role,
 				AG:      identity.AuthGeneration,
+				PV:      identity.ProductVersion,
+				RCV:     identity.RemoteControlVersion,
+				NoRC:    !identity.HasRemoteControl,
 				Name:    identity.Name,
 				AuthIAT: identity.IssuedAtSec,
 			}
@@ -412,8 +415,8 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// AdminGuard just verified a fresh session via /me: evaluate timestamp-scoped revocations against now.
-	if s.revocations.MatchesWithOrgAt(identity.OrgID, identity.UserID, identity.DeviceID, identity.AuthGeneration, s.signer.Now().Unix()) {
+	// AdminGuard just verified a fresh session via /me: evaluate timestamp-scoped and product revocations.
+	if s.revocations.MatchesWithOrgProductAt(identity.OrgID, identity.UserID, identity.DeviceID, identity.AuthGeneration, identity.ProductVersion, identity.RemoteControlVersion, identity.HasRemoteControl, s.signer.Now().Unix()) {
 		writeError(w, http.StatusUnauthorized, "TOKEN_REVOKED", "Session has been revoked")
 		return
 	}
@@ -425,6 +428,9 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 		Dev:  identity.DeviceID,
 		Role: req.Role,
 		AG:   identity.AuthGeneration,
+		PV:   identity.ProductVersion,
+		RCV:  identity.RemoteControlVersion,
+		NoRC: !identity.HasRemoteControl,
 		Name: identity.Name,
 	}
 	s.writeMintedTicket(w, r, claims, s.cfg.TicketTTL)
@@ -569,17 +575,20 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.hub.Attach(conn, hub.PeerIdentity{
-		Role:           role,
-		OrgID:          claims.Org,
-		UserID:         claims.Sub,
-		EmployeeID:     claims.Emp,
-		DeviceID:       claims.Dev,
-		AuthGeneration: claims.AG,
-		IssuedAtSec:    claims.EffectiveAuthIAT(),
-		HostID:         resolution.HostID,
-		PeerID:         resolution.PeerID,
-		HostNodeID:     resolution.HostNodeID,
-		ExpiresAtMs:    claims.EXP * 1000,
+		Role:                 role,
+		OrgID:                claims.Org,
+		UserID:               claims.Sub,
+		EmployeeID:           claims.Emp,
+		DeviceID:             claims.Dev,
+		AuthGeneration:       claims.AG,
+		ProductVersion:       claims.PV,
+		RemoteControlVersion: claims.RCV,
+		NoRemoteControl:      claims.NoRC,
+		IssuedAtSec:          claims.EffectiveAuthIAT(),
+		HostID:               resolution.HostID,
+		PeerID:               resolution.PeerID,
+		HostNodeID:           resolution.HostNodeID,
+		ExpiresAtMs:          claims.EXP * 1000,
 	})
 }
 
@@ -703,9 +712,12 @@ func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	mode := "account"
-	if claims.RevokedDeviceID != "" {
-		mode = "device"
+	mode := claims.Kind
+	if mode == "" {
+		mode = auth.LogoutKindAccount
+		if claims.RevokedDeviceID != "" {
+			mode = auth.LogoutKindDevice
+		}
 	}
 
 	// Replay cache: duplicate Admin webhook retries are idempotent no-ops.
@@ -719,6 +731,64 @@ func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request)
 		}
 		if claims.RevokedDeviceID != "" {
 			resp["deviceId"] = claims.RevokedDeviceID
+		}
+		if claims.Kind == auth.LogoutKindProduct {
+			resp["product"] = claims.Product
+			if claims.ProductVersion != nil {
+				resp["productVersion"] = *claims.ProductVersion
+			}
+			if curMinPV := s.revocations.MinProductVersion(claims.OrgID, claims.Sub, claims.Product); curMinPV != nil {
+				resp["minProductVersion"] = *curMinPV
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	if claims.Kind == auth.LogoutKindProduct && claims.ProductVersion != nil {
+		revokedVersion := *claims.ProductVersion
+		revokedAtSec := claims.IAT
+		advanced, minPV := s.revocations.RevokeProductWithOrgAt(claims.OrgID, claims.Sub, claims.Product, revokedVersion, revokedAtSec)
+		if !advanced {
+			resp := map[string]any{
+				"ok":             true,
+				"idempotent":     true,
+				"mode":           auth.LogoutKindProduct,
+				"userId":         claims.Sub,
+				"orgId":          claims.OrgID,
+				"product":        claims.Product,
+				"productVersion": revokedVersion,
+			}
+			if minPV != nil {
+				resp["minProductVersion"] = *minPV
+			}
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+		ev := broker.RevocationEvent{
+			OrgID:                 claims.OrgID,
+			UserID:                claims.Sub,
+			Product:               claims.Product,
+			RevokedProductVersion: revokedVersion,
+			MinProductVersion:     minPV,
+			RevokedAtSec:          revokedAtSec,
+			RevokedAtMs:           s.signer.Now().UnixMilli(),
+		}
+		closedCount := s.hub.RevokeLocal(ev)
+		if err := s.broker.PublishRevocation(r.Context(), ev); err != nil {
+			s.log.Warn("failed to publish policy-changed revocation to broker", "userId", claims.Sub, "product", claims.Product, "err", err)
+		}
+		resp := map[string]any{
+			"ok":                true,
+			"mode":              auth.LogoutKindProduct,
+			"userId":            claims.Sub,
+			"orgId":             claims.OrgID,
+			"product":           claims.Product,
+			"productVersion":    revokedVersion,
+			"closedConnections": closedCount,
+		}
+		if minPV != nil {
+			resp["minProductVersion"] = *minPV
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return

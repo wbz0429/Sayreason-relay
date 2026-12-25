@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"strconv"
@@ -17,14 +18,16 @@ import (
 )
 
 const (
-	redisHostKeyPrefix    = "relay:hosts:"
-	redisNodeChanPrefix   = "relay:node:"
-	redisBroadcastChannel = "relay:broadcast"
-	redisRevokeChannel    = "relay:revocations"
-	redisSSOLogoutChannel = "sso:logout"
-	redisHostTTLSeconds   = 90
-	redisHeartbeatPeriod  = 30 * time.Second
-	redisCmdTimeout       = 5 * time.Second
+	redisHostKeyPrefix           = "relay:hosts:"
+	redisNodeChanPrefix          = "relay:node:"
+	redisBroadcastChannel        = "relay:broadcast"
+	redisRevokeChannel           = "relay:revocations"
+	redisSSOLogoutChannel        = "sso:logout"
+	redisSSOPolicyChangedChannel = "sso:policy-changed"
+	redisHostTTLSeconds          = 90
+	redisHeartbeatPeriod         = 30 * time.Second
+	redisCmdTimeout              = 5 * time.Second
+	maxSafeBrokerInt64     int64 = (1 << 53) - 1
 )
 
 type redisConfig struct {
@@ -301,7 +304,7 @@ func (r *RedisBroker) dialAndSubscribe(ctx context.Context) (net.Conn, *bufio.Re
 		return nil, nil, err
 	}
 	nodeChan := redisNodeChanPrefix + r.nodeID
-	if err := writeRESPCommand(wr, "SUBSCRIBE", nodeChan, redisBroadcastChannel, redisRevokeChannel, redisSSOLogoutChannel); err != nil {
+	if err := writeRESPCommand(wr, "SUBSCRIBE", nodeChan, redisBroadcastChannel, redisRevokeChannel, redisSSOLogoutChannel, redisSSOPolicyChangedChannel); err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
@@ -309,9 +312,9 @@ func (r *RedisBroker) dialAndSubscribe(ctx context.Context) (net.Conn, *bufio.Re
 		_ = conn.Close()
 		return nil, nil, err
 	}
-	// Read the 4 subscribe confirmations.
+	// Read the 5 subscribe confirmations.
 	_ = conn.SetReadDeadline(time.Now().Add(redisCmdTimeout))
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		if _, err := readRESPValue(rd); err != nil {
 			_ = conn.Close()
 			return nil, nil, err
@@ -381,25 +384,30 @@ func (r *RedisBroker) subscribeLoop(ctx context.Context, conn net.Conn, rd *bufi
 		payload, _ := arr[2].(string)
 
 		switch channel {
-		case redisRevokeChannel, redisSSOLogoutChannel:
+		case redisRevokeChannel, redisSSOLogoutChannel, redisSSOPolicyChangedChannel:
 			if onRevocation == nil {
 				continue
 			}
 			var raw struct {
-				FromNode          string `json:"fromNode"`
-				OrgID             string `json:"orgId"`
-				OrgIDSnake        string `json:"org_id"`
-				UserID            string `json:"userId"`
-				Sub               string `json:"sub"`
-				DeviceID          string `json:"deviceId"`
-				RevokedDeviceID   string `json:"revoked_device_id"`
-				RevokedDeviceCam  string `json:"revokedDeviceId"`
-				MinAuthGeneration *int   `json:"minAuthGeneration"`
-				AuthGen           *int   `json:"auth_gen"`
-				AuthGenerationCam *int   `json:"authGeneration"`
-				RevokedAtSec      int64  `json:"revokedAtSec"`
-				IAT               int64  `json:"iat"`
-				RevokedAtMs       int64  `json:"revokedAtMs"`
+				FromNode              string `json:"fromNode"`
+				OrgID                 string `json:"orgId"`
+				OrgIDSnake            string `json:"org_id"`
+				UserID                string `json:"userId"`
+				Sub                   string `json:"sub"`
+				DeviceID              string `json:"deviceId"`
+				RevokedDeviceID       string `json:"revoked_device_id"`
+				RevokedDeviceCam      string `json:"revokedDeviceId"`
+				MinAuthGeneration     *int   `json:"minAuthGeneration"`
+				AuthGen               *int   `json:"auth_gen"`
+				AuthGenerationCam     *int   `json:"authGeneration"`
+				Product               string `json:"product"`
+				RevokedProductVersion int    `json:"revokedProductVersion"`
+				ProductVersion        int    `json:"product_version"`
+				Version               int    `json:"version"`
+				MinProductVersion     *int   `json:"minProductVersion"`
+				RevokedAtSec          int64  `json:"revokedAtSec"`
+				IAT                   int64  `json:"iat"`
+				RevokedAtMs           int64  `json:"revokedAtMs"`
 			}
 			if err := json.Unmarshal([]byte(payload), &raw); err == nil {
 				if raw.FromNode != "" && raw.FromNode == r.nodeID {
@@ -416,6 +424,49 @@ func (r *RedisBroker) subscribeLoop(ctx context.Context, conn net.Conn, rd *bufi
 				if orgID == "" {
 					orgID = strings.TrimSpace(raw.OrgIDSnake)
 				}
+				revokedAtSec := raw.RevokedAtSec
+				if revokedAtSec == 0 {
+					revokedAtSec = raw.IAT
+				}
+				if revokedAtSec == 0 && raw.RevokedAtMs > 0 {
+					revokedAtSec = raw.RevokedAtMs / 1000
+				}
+
+				product := strings.TrimSpace(raw.Product)
+				if channel == redisSSOPolicyChangedChannel || product != "" {
+					// Single-product revocation: ONLY accept Relay-owned products; ignore foreign products
+					// (e.g. peerHub, knowledgeHub) so they never mutate into account-wide Relay logouts.
+					if product != "personalAgent" && product != "remoteControl" {
+						continue
+					}
+					revokedPV := raw.RevokedProductVersion
+					if revokedPV == 0 {
+						revokedPV = raw.ProductVersion
+					}
+					if revokedPV == 0 {
+						revokedPV = raw.Version
+					}
+					if revokedPV < 1 || int64(revokedPV) >= maxSafeBrokerInt64 || revokedPV >= math.MaxInt {
+						continue
+					}
+					minPV := raw.MinProductVersion
+					if minPV == nil || *minPV != revokedPV+1 {
+						v := revokedPV + 1
+						minPV = &v
+					}
+					onRevocation(RevocationEvent{
+						FromNode:              raw.FromNode,
+						OrgID:                 orgID,
+						UserID:                uid,
+						Product:               product,
+						RevokedProductVersion: revokedPV,
+						MinProductVersion:     minPV,
+						RevokedAtSec:          revokedAtSec,
+						RevokedAtMs:           raw.RevokedAtMs,
+					})
+					continue
+				}
+
 				devID := strings.TrimSpace(raw.DeviceID)
 				if devID == "" {
 					devID = strings.TrimSpace(raw.RevokedDeviceID)
@@ -434,13 +485,6 @@ func (r *RedisBroker) subscribeLoop(ctx context.Context, conn net.Conn, rd *bufi
 				// ignore non-positive auth_gen so auth_gen=0 can never silently no-op.
 				if devID != "" || (minAG != nil && *minAG <= 0) {
 					minAG = nil
-				}
-				revokedAtSec := raw.RevokedAtSec
-				if revokedAtSec == 0 {
-					revokedAtSec = raw.IAT
-				}
-				if revokedAtSec == 0 && raw.RevokedAtMs > 0 {
-					revokedAtSec = raw.RevokedAtMs / 1000
 				}
 				onRevocation(RevocationEvent{
 					FromNode:          raw.FromNode,
