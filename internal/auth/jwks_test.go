@@ -369,3 +369,226 @@ func TestJWKSKnownKidBadSigDoesNotRefresh(t *testing.T) {
 		t.Fatalf("forged signature on known kid must not trigger JWKS refresh, got %d fetches", fetches.Load())
 	}
 }
+
+func TestJWKSPolicyChangedAndProductVersion(t *testing.T) {
+	kp := newTestKeypair(t, "k1")
+	jwksSrv, _, _ := newTestJWKSServer(t, []testKeypair{kp})
+	now := time.Unix(1800000000, 0)
+	issuer := "https://user.sayreason.ai"
+	policyEvent := PolicyChangedEvent(issuer)
+
+	v, err := NewJWKSVerifier(JWKSVerifierOptions{
+		JWKSURL:  jwksSrv.URL,
+		Issuer:   issuer + "/",
+		Audience: "assistant-relay",
+		NowFunc:  func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewJWKSVerifier: %v", err)
+	}
+
+	// 1. Service JWT with valid product_version + remote_control_version succeeds and extracts both.
+	svcTok := signTestJWT(t, kp, map[string]any{"typ": "JWT"}, map[string]any{
+		"iss":                    issuer,
+		"aud":                    "assistant-relay",
+		"sub":                    "u_1",
+		"org_id":                 "org_1",
+		"auth_gen":               1,
+		"product_version":        3,
+		"remote_control_version": 4,
+		"scope":                  "assistant:host",
+		"entitlements":           map[string]any{"personalAgent": true, "remoteControl": true},
+		"iat":                    now.Unix(),
+		"exp":                    now.Add(10 * time.Minute).Unix(),
+	})
+	id, err := v.VerifyServiceToken(context.Background(), svcTok, "host", "")
+	if err != nil || id.ProductVersion != 3 || id.RemoteControlVersion != 4 || !id.HasRemoteControl {
+		t.Fatalf("expected ProductVersion=3 RemoteControlVersion=4 HasRemoteControl=true, got id=%+v err=%v", id, err)
+	}
+
+	// Service JWT with entitlements.remoteControl=false marks HasRemoteControl=false.
+	paOnlyTok := signTestJWT(t, kp, map[string]any{"typ": "JWT"}, map[string]any{
+		"iss":             issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_1",
+		"org_id":          "org_1",
+		"auth_gen":        1,
+		"product_version": 2,
+		"scope":           "assistant:host",
+		"entitlements":    map[string]any{"personalAgent": true, "remoteControl": false},
+		"iat":             now.Unix(),
+		"exp":             now.Add(10 * time.Minute).Unix(),
+	})
+	idPAOnly, err := v.VerifyServiceToken(context.Background(), paOnlyTok, "host", "")
+	if err != nil || idPAOnly.ProductVersion != 2 || idPAOnly.HasRemoteControl {
+		t.Fatalf("expected HasRemoteControl=false for PA-only JWT, got id=%+v err=%v", idPAOnly, err)
+	}
+
+	// Invalid or unsafe product_version / remote_control_version on service JWT rejected.
+	for _, badPV := range []any{-1, 1.5, "3", float64(1e20)} {
+		badSvc := signTestJWT(t, kp, map[string]any{"typ": "JWT"}, map[string]any{
+			"iss":             issuer,
+			"aud":             "assistant-relay",
+			"sub":             "u_1",
+			"org_id":          "org_1",
+			"product_version": badPV,
+			"scope":           "assistant:host",
+			"exp":             now.Add(10 * time.Minute).Unix(),
+		})
+		if _, err := v.VerifyServiceToken(context.Background(), badSvc, "host", ""); !errors.Is(err, ErrJWTInvalid) {
+			t.Fatalf("expected invalid product_version %v rejected, got %v", badPV, err)
+		}
+		badRCV := signTestJWT(t, kp, map[string]any{"typ": "JWT"}, map[string]any{
+			"iss":                    issuer,
+			"aud":                    "assistant-relay",
+			"sub":                    "u_1",
+			"org_id":                 "org_1",
+			"remote_control_version": badPV,
+			"scope":                  "assistant:host",
+			"exp":                    now.Add(10 * time.Minute).Unix(),
+		})
+		if _, err := v.VerifyServiceToken(context.Background(), badRCV, "host", ""); !errors.Is(err, ErrJWTInvalid) {
+			t.Fatalf("expected invalid remote_control_version %v rejected, got %v", badPV, err)
+		}
+	}
+
+	// 2. Valid policy-changed tokens for personalAgent and remoteControl.
+	for _, product := range []string{ProductPersonalAgent, ProductRemoteControl} {
+		tok := signTestJWT(t, kp, map[string]any{"typ": "logout+jwt"}, map[string]any{
+			"iss":             issuer,
+			"aud":             "assistant-relay",
+			"sub":             "u_1",
+			"org_id":          "org_1",
+			"jti":             "revoke_" + product,
+			"product":         product,
+			"product_version": 2,
+			"events":          map[string]any{policyEvent: map[string]any{}},
+			"iat":             now.Unix(),
+			"exp":             now.Add(2 * time.Minute).Unix(),
+		})
+		lc, err := v.VerifyLogoutToken(context.Background(), tok)
+		if err != nil {
+			t.Fatalf("expected valid policy-changed token for %s, got %v", product, err)
+		}
+		if lc.Kind != LogoutKindProduct || lc.Product != product || lc.ProductVersion == nil || *lc.ProductVersion != 2 {
+			t.Fatalf("unexpected policy-changed claims for %s: %+v", product, lc)
+		}
+		// Must never be accepted as a Service JWT.
+		if _, err := v.VerifyServiceToken(context.Background(), tok, "host", ""); !errors.Is(err, ErrJWTInvalid) {
+			t.Fatalf("expected policy-changed token rejected as service JWT, got %v", err)
+		}
+	}
+
+	// 3. Invalid policy-changed / ambiguous / foreign-product tokens MUST be rejected.
+	invalidCases := []struct {
+		name   string
+		claims map[string]any
+	}{
+		{
+			name: "dual events",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j1", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": 2,
+				"events": map[string]any{BackchannelLogoutEvent: map[string]any{}, policyEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "foreign product peerHub",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j2", "iat": now.Unix(),
+				"product": "peerHub", "product_version": 2,
+				"events": map[string]any{policyEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "zero product_version",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j3", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": 0,
+				"events": map[string]any{policyEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "fractional product_version",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j4", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": 2.5,
+				"events": map[string]any{policyEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "forbidden auth_gen on policy-changed",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j5", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": 2, "auth_gen": 3,
+				"events": map[string]any{policyEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "forbidden revoked_device_id on policy-changed",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j6", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": 2, "revoked_device_id": "dev_1",
+				"events": map[string]any{policyEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "forbidden product on standard backchannel-logout",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j7", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": 2,
+				"events": map[string]any{BackchannelLogoutEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "wrong issuer in policy-changed event key",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j8", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": 2,
+				"events": map[string]any{"https://evil.example/events/policy-changed": map[string]any{}},
+			},
+		},
+		{
+			name: "extra unknown event key alongside valid backchannel-logout",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j9", "iat": now.Unix(),
+				"events": map[string]any{
+					BackchannelLogoutEvent:                      map[string]any{},
+					"https://evil.example/events/policy-changed": map[string]any{},
+				},
+			},
+		},
+		{
+			name: "overflow product_version >= maxSafeInt64",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j10", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": float64(1e20),
+				"events": map[string]any{policyEvent: map[string]any{}},
+			},
+		},
+		{
+			name: "maxSafeInt64 boundary product_version",
+			claims: map[string]any{
+				"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j11", "iat": now.Unix(),
+				"product": ProductPersonalAgent, "product_version": maxSafeInt64,
+				"events": map[string]any{policyEvent: map[string]any{}},
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		tok := signTestJWT(t, kp, map[string]any{"typ": "logout+jwt"}, tc.claims)
+		if _, err := v.VerifyLogoutToken(context.Background(), tok); !errors.Is(err, ErrJWTInvalid) {
+			t.Fatalf("case %q: expected ErrJWTInvalid, got %v", tc.name, err)
+		}
+	}
+
+	// Empty header typ MUST be rejected on logout / policy-changed tokens.
+	emptyTypTok := signTestJWT(t, kp, map[string]any{}, map[string]any{
+		"iss": issuer, "aud": "assistant-relay", "sub": "u_1", "org_id": "org_1", "jti": "j_notyp", "iat": now.Unix(),
+		"product": ProductPersonalAgent, "product_version": 2,
+		"events": map[string]any{policyEvent: map[string]any{}},
+	})
+	if _, err := v.VerifyLogoutToken(context.Background(), emptyTypTok); !errors.Is(err, ErrJWTInvalid) {
+		t.Fatalf("expected empty typ logout token rejected, got %v", err)
+	}
+}

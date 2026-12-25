@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -12,12 +13,15 @@ const (
 )
 
 type RevocationRule struct {
-	OrgID             string
-	UserID            string
-	DeviceID          string
-	MinAuthGeneration *int
-	RevokedAtSec      int64
-	ExpiresAt         time.Time
+	OrgID                 string
+	UserID                string
+	DeviceID              string
+	MinAuthGeneration     *int
+	Product               string
+	RevokedProductVersion int
+	MinProductVersion     *int
+	RevokedAtSec          int64
+	ExpiresAt             time.Time
 }
 
 // RevocationStore caches active revocations and processed logout JTIs in memory with TTL expiration.
@@ -110,9 +114,14 @@ func (r *RevocationStore) RevokeWithOrgAt(orgID, userID, deviceID string, minAut
 	defer r.mu.Unlock()
 
 	existing := r.pruneLocked(r.byUser[userID], now)
+	if len(existing) == 0 {
+		delete(r.byUser, userID)
+	} else {
+		r.byUser[userID] = existing
+	}
 	// Merge if an identical scope rule exists to keep slice compact and enforce monotonicity.
 	for i := range existing {
-		if existing[i].OrgID == orgID && existing[i].DeviceID == deviceID {
+		if existing[i].Product == "" && existing[i].OrgID == orgID && existing[i].DeviceID == deviceID {
 			if existing[i].MinAuthGeneration == nil && minAGCopy == nil {
 				if revokedAtSec > 0 && existing[i].RevokedAtSec > 0 && revokedAtSec <= existing[i].RevokedAtSec {
 					return false
@@ -150,25 +159,113 @@ func (r *RevocationStore) RevokeWithOrgAt(orgID, userID, deviceID string, minAut
 	return true
 }
 
+// RevokeProductWithOrgAt records a single-product policy-changed revocation without bumping auth_gen.
+// Both `personalAgent` (checked against `product_version`) and `remoteControl` (checked against Admin PR #7's
+// `remote_control_version` + `entitlements.remoteControl`) advance independent monotonic
+// `minProductVersion = revokedVersion + 1` floors keyed by (orgID, userID, product), so neither
+// corrupts the other, delayed/retried webhooks stay idempotent, and same-second re-grants pass immediately.
+func (r *RevocationStore) RevokeProductWithOrgAt(orgID, userID, product string, revokedVersion int, revokedAtSec int64) (bool, *int) {
+	orgID = strings.TrimSpace(orgID)
+	userID = strings.TrimSpace(userID)
+	product = strings.TrimSpace(product)
+	if userID == "" || revokedVersion < 1 || int64(revokedVersion) >= maxSafeInt64 || revokedVersion >= math.MaxInt ||
+		(product != ProductPersonalAgent && product != ProductRemoteControl) {
+		return false, nil
+	}
+
+	now := r.nowFunc()
+	exp := now.Add(r.ttl)
+	v := revokedVersion + 1
+	minPV := &v
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	existing := r.pruneLocked(r.byUser[userID], now)
+	if len(existing) == 0 {
+		delete(r.byUser, userID)
+	} else {
+		r.byUser[userID] = existing
+	}
+	for i := range existing {
+		if existing[i].OrgID == orgID && existing[i].Product == product {
+			if revokedVersion <= existing[i].RevokedProductVersion {
+				var curCopy *int
+				if existing[i].MinProductVersion != nil {
+					cv := *existing[i].MinProductVersion
+					curCopy = &cv
+				}
+				return false, curCopy
+			}
+			existing[i].RevokedProductVersion = revokedVersion
+			mv := *minPV
+			existing[i].MinProductVersion = &mv
+			if revokedAtSec > existing[i].RevokedAtSec {
+				existing[i].RevokedAtSec = revokedAtSec
+			}
+			existing[i].ExpiresAt = exp
+			r.byUser[userID] = existing
+			return true, minPV
+		}
+	}
+	storedMinPV := *minPV
+	existing = append(existing, RevocationRule{
+		OrgID:                 orgID,
+		UserID:                userID,
+		Product:               product,
+		RevokedProductVersion: revokedVersion,
+		MinProductVersion:     &storedMinPV,
+		RevokedAtSec:          revokedAtSec,
+		ExpiresAt:             exp,
+	})
+	r.byUser[userID] = existing
+	return true, minPV
+}
+
+// MinProductVersion returns the currently active minimum accepted version for (orgID, userID, product), or nil.
+func (r *RevocationStore) MinProductVersion(orgID, userID, product string) *int {
+	orgID = strings.TrimSpace(orgID)
+	userID = strings.TrimSpace(userID)
+	product = strings.TrimSpace(product)
+	now := r.nowFunc()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, rule := range r.byUser[userID] {
+		if now.After(rule.ExpiresAt) {
+			continue
+		}
+		if rule.OrgID == orgID && rule.Product == product && rule.MinProductVersion != nil {
+			v := *rule.MinProductVersion
+			return &v
+		}
+	}
+	return nil
+}
+
 func (r *RevocationStore) IsRevoked(claims *TicketClaims) bool {
 	if claims == nil {
 		return true
 	}
-	return r.MatchesWithOrgAt(claims.Org, claims.Sub, claims.Dev, claims.AG, claims.EffectiveAuthIAT())
+	return r.MatchesWithOrgProductAt(claims.Org, claims.Sub, claims.Dev, claims.AG, claims.PV, claims.RCV, claims.HasRemoteControl(), claims.EffectiveAuthIAT())
 }
 
 // Matches returns true if a credential/connection with (userID, deviceID, authGeneration) is revoked.
 func (r *RevocationStore) Matches(userID, deviceID string, authGeneration int) bool {
-	return r.MatchesWithOrgAt("", userID, deviceID, authGeneration, 0)
+	return r.MatchesWithOrgProductAt("", userID, deviceID, authGeneration, 0, 0, true, 0)
 }
 
 // MatchesWithOrg checks tenant-scoped revocation without an issuedAt timestamp.
 func (r *RevocationStore) MatchesWithOrg(orgID, userID, deviceID string, authGeneration int) bool {
-	return r.MatchesWithOrgAt(orgID, userID, deviceID, authGeneration, 0)
+	return r.MatchesWithOrgProductAt(orgID, userID, deviceID, authGeneration, 0, 0, true, 0)
 }
 
 // MatchesWithOrgAt checks tenant-scoped revocation while respecting RevokedAtSec for non-auth_gen rules.
 func (r *RevocationStore) MatchesWithOrgAt(orgID, userID, deviceID string, authGeneration int, issuedAtSec int64) bool {
+	return r.MatchesWithOrgProductAt(orgID, userID, deviceID, authGeneration, 0, 0, true, issuedAtSec)
+}
+
+// MatchesWithOrgProductAt checks account, device, and single-product revocation rules for a credential/connection.
+func (r *RevocationStore) MatchesWithOrgProductAt(orgID, userID, deviceID string, authGeneration, productVersion, remoteControlVersion int, hasRemoteControl bool, issuedAtSec int64) bool {
 	now := r.nowFunc()
 	orgID = strings.TrimSpace(orgID)
 
@@ -185,7 +282,7 @@ func (r *RevocationStore) MatchesWithOrgAt(orgID, userID, deviceID string, authG
 		if rule.OrgID != "" && orgID != "" && rule.OrgID != orgID {
 			continue
 		}
-		if ruleMatchesAt(rule, deviceID, authGeneration, issuedAtSec) {
+		if ruleMatchesProductAt(rule, deviceID, authGeneration, productVersion, remoteControlVersion, hasRemoteControl, issuedAtSec) {
 			r.mu.RUnlock()
 			return true
 		}
@@ -224,7 +321,67 @@ func RuleMatchesWithOrgAt(orgID, targetOrgID, userID, targetUserID, deviceID, ta
 	return true
 }
 
-func ruleMatchesAt(rule RevocationRule, deviceID string, authGeneration int, issuedAtSec int64) bool {
+// RuleMatchesWithOrgProductAt matches either an account/device revocation event or a single-product
+// policy-changed revocation event against a live connection's identity.
+func RuleMatchesWithOrgProductAt(
+	orgID, targetOrgID, userID, targetUserID, deviceID, targetDeviceID string,
+	authGen int, minAuthGen *int,
+	productVersion, remoteControlVersion int, hasRemoteControl bool,
+	product string, minProductVersion *int,
+	issuedAtSec, revokedAtSec int64,
+) bool {
+	if product == "" {
+		return RuleMatchesWithOrgAt(orgID, targetOrgID, userID, targetUserID, deviceID, targetDeviceID, authGen, minAuthGen, issuedAtSec, revokedAtSec)
+	}
+	if userID != targetUserID {
+		return false
+	}
+	if targetOrgID != "" && orgID != "" && orgID != targetOrgID {
+		return false
+	}
+	switch product {
+	case ProductPersonalAgent:
+		if minProductVersion != nil {
+			return productVersion < *minProductVersion
+		}
+	case ProductRemoteControl:
+		if !hasRemoteControl {
+			return false
+		}
+		if minProductVersion != nil {
+			return remoteControlVersion < *minProductVersion
+		}
+	default:
+		return false
+	}
+	if revokedAtSec > 0 && issuedAtSec > 0 {
+		return issuedAtSec <= revokedAtSec
+	}
+	return true
+}
+
+func ruleMatchesProductAt(rule RevocationRule, deviceID string, authGeneration, productVersion, remoteControlVersion int, hasRemoteControl bool, issuedAtSec int64) bool {
+	if rule.Product != "" {
+		switch rule.Product {
+		case ProductPersonalAgent:
+			if rule.MinProductVersion != nil {
+				return productVersion < *rule.MinProductVersion
+			}
+		case ProductRemoteControl:
+			if !hasRemoteControl {
+				return false
+			}
+			if rule.MinProductVersion != nil {
+				return remoteControlVersion < *rule.MinProductVersion
+			}
+		default:
+			return false
+		}
+		if rule.RevokedAtSec > 0 && issuedAtSec > 0 {
+			return issuedAtSec <= rule.RevokedAtSec
+		}
+		return true
+	}
 	if rule.DeviceID != "" && rule.DeviceID != deviceID {
 		return false
 	}
@@ -270,5 +427,6 @@ func (r *RevocationStore) pruneLocked(rules []RevocationRule, now time.Time) []R
 			out = append(out, rule)
 		}
 	}
+	clear(rules[len(out):])
 	return out
 }

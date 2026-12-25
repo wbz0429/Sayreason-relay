@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -15,15 +16,26 @@ import (
 )
 
 const (
-	BackchannelLogoutEvent = "http://schemas.openid.net/event/backchannel-logout"
-	defaultJWKSCacheTTL    = 5 * time.Minute
-	defaultJWKSMinRefresh  = 10 * time.Second
-	defaultJWKSClockSkew   = 30 * time.Second
-	maxLogoutAge           = 300 * time.Second
-	maxLogoutFuture        = 60 * time.Second
-	maxJWKSBodyBytes       = 256 * 1024
-	maxJWTLength           = 16384
+	BackchannelLogoutEvent   = "http://schemas.openid.net/event/backchannel-logout"
+	PolicyChangedEventSuffix = "/events/policy-changed"
+	ProductPersonalAgent     = "personalAgent"
+	ProductRemoteControl     = "remoteControl"
+	LogoutKindAccount        = "account"
+	LogoutKindDevice         = "device"
+	LogoutKindProduct        = "product"
+	defaultJWKSCacheTTL      = 5 * time.Minute
+	defaultJWKSMinRefresh    = 10 * time.Second
+	defaultJWKSClockSkew     = 30 * time.Second
+	maxLogoutAge             = 300 * time.Second
+	maxLogoutFuture          = 60 * time.Second
+	maxJWKSBodyBytes         = 256 * 1024
+	maxJWTLength             = 16384
+	maxSafeInt64       int64 = (1 << 53) - 1
 )
+
+func PolicyChangedEvent(issuer string) string {
+	return normalizeIssuer(issuer) + PolicyChangedEventSuffix
+}
 
 var (
 	ErrJWKSUnavailable = errors.New("admin jwks unavailable")
@@ -44,12 +56,15 @@ type JWKSVerifierOptions struct {
 }
 
 type LogoutClaims struct {
+	Kind            string
 	Sub             string
 	OrgID           string
 	JTI             string
 	IAT             int64
 	AuthGen         *int
 	RevokedDeviceID string
+	Product         string
+	ProductVersion  *int
 }
 
 type cachedJWK struct {
@@ -231,6 +246,7 @@ func (v *JWKSVerifier) VerifyServiceToken(ctx context.Context, rawToken, role, c
 
 	rawEnt, hasEnt := payload["entitlements"]
 	_, hasEntScope := scopes["entitlements"]
+	hasRemoteControl := true
 	if hasEnt || hasEntScope {
 		ent, ok := rawEnt.(map[string]any)
 		if !ok {
@@ -243,6 +259,13 @@ func (v *JWKSVerifier) VerifyServiceToken(ctx context.Context, rawToken, role, c
 		}
 		if !((paExists && paAllowed) || (arExists && arAllowed)) {
 			return nil, ErrAssistantRelayForbidden
+		}
+		if rcRaw, exists := ent["remoteControl"]; exists {
+			rcAllowed, ok := jsonBool(rcRaw)
+			if !ok {
+				return nil, ErrJWTInvalid
+			}
+			hasRemoteControl = rcAllowed
 		}
 	}
 
@@ -259,20 +282,39 @@ func (v *JWKSVerifier) VerifyServiceToken(ctx context.Context, rawToken, role, c
 		devID = jsonString(payload["deviceId"])
 	}
 	authGen := 0
-	if ag, ok := jsonInt64(payload["auth_gen"]); ok && ag >= 0 {
+	if ag, ok := jsonExactInt64(payload["auth_gen"]); ok && ag >= 0 {
 		authGen = int(ag)
-	} else if ag, ok := jsonInt64(payload["authGeneration"]); ok && ag >= 0 {
+	} else if ag, ok := jsonExactInt64(payload["authGeneration"]); ok && ag >= 0 {
 		authGen = int(ag)
+	}
+	productVersion := 0
+	if rawPV, hasPV := payload["product_version"]; hasPV {
+		pv, ok := jsonExactInt64(rawPV)
+		if !ok || pv < 0 {
+			return nil, ErrJWTInvalid
+		}
+		productVersion = int(pv)
+	}
+	remoteControlVersion := 0
+	if rawRCV, hasRCV := payload["remote_control_version"]; hasRCV {
+		rcv, ok := jsonExactInt64(rawRCV)
+		if !ok || rcv < 0 {
+			return nil, ErrJWTInvalid
+		}
+		remoteControlVersion = int(rcv)
 	}
 
 	return &VerifiedIdentity{
-		UserID:         sub,
-		EmployeeID:     empID,
-		OrgID:          orgID,
-		Name:           name,
-		DeviceID:       devID,
-		AuthGeneration: authGen,
-		IssuedAtSec:    iatSec,
+		UserID:               sub,
+		EmployeeID:           empID,
+		OrgID:                orgID,
+		Name:                 name,
+		DeviceID:             devID,
+		AuthGeneration:       authGen,
+		ProductVersion:       productVersion,
+		RemoteControlVersion: remoteControlVersion,
+		HasRemoteControl:     hasRemoteControl,
+		IssuedAtSec:          iatSec,
 	}, nil
 }
 
@@ -281,7 +323,7 @@ func (v *JWKSVerifier) VerifyLogoutToken(ctx context.Context, rawToken string) (
 	if err != nil {
 		return nil, err
 	}
-	if hdr.Typ != "" && !strings.EqualFold(hdr.Typ, "logout+jwt") {
+	if !strings.EqualFold(strings.TrimSpace(hdr.Typ), "logout+jwt") {
 		return nil, ErrJWTInvalid
 	}
 	if _, hasNonce := payload["nonce"]; hasNonce {
@@ -293,15 +335,19 @@ func (v *JWKSVerifier) VerifyLogoutToken(ctx context.Context, rawToken string) (
 		}
 	}
 	events, ok := payload["events"].(map[string]any)
-	if !ok {
-		return nil, ErrJWTInvalid
-	}
-	if _, ok := events[BackchannelLogoutEvent].(map[string]any); !ok {
+	if !ok || len(events) != 1 {
 		return nil, ErrJWTInvalid
 	}
 
 	if err := v.validateIssuerAndAudience(payload); err != nil {
 		return nil, err
+	}
+
+	_, hasBackchannel := events[BackchannelLogoutEvent].(map[string]any)
+	_, hasPolicyChanged := events[PolicyChangedEvent(v.issuer)].(map[string]any)
+	if hasBackchannel == hasPolicyChanged {
+		// Reject tokens with neither event or ambiguous dual-event tokens.
+		return nil, ErrJWTInvalid
 	}
 
 	nowSec := v.nowFunc().Unix()
@@ -329,9 +375,45 @@ func (v *JWKSVerifier) VerifyLogoutToken(ctx context.Context, rawToken string) (
 	if orgID == "" {
 		orgID = jsonString(payload["orgId"])
 	}
-	// Require org_id on back-channel logout tokens so revocation can never wildcard across tenants.
+	// Require org_id on back-channel logout / policy-changed tokens so revocation can never wildcard across tenants.
 	if sub == "" || jti == "" || orgID == "" {
 		return nil, ErrJWTInvalid
+	}
+
+	if hasPolicyChanged {
+		for _, forbidden := range []string{"auth_gen", "authGeneration", "revoked_device_id", "revokedDeviceId"} {
+			if _, exists := payload[forbidden]; exists {
+				return nil, ErrJWTInvalid
+			}
+		}
+		product := jsonString(payload["product"])
+		if product != ProductPersonalAgent && product != ProductRemoteControl {
+			return nil, ErrJWTInvalid
+		}
+		rawPV, hasPV := payload["product_version"]
+		if !hasPV {
+			return nil, ErrJWTInvalid
+		}
+		pv, ok := jsonExactInt64(rawPV)
+		if !ok || pv < 1 || pv >= maxSafeInt64 || pv >= int64(math.MaxInt) {
+			return nil, ErrJWTInvalid
+		}
+		pvVal := int(pv)
+		return &LogoutClaims{
+			Kind:           LogoutKindProduct,
+			Sub:            sub,
+			OrgID:          orgID,
+			JTI:            jti,
+			IAT:            iat,
+			Product:        product,
+			ProductVersion: &pvVal,
+		}, nil
+	}
+
+	for _, forbidden := range []string{"product", "product_version"} {
+		if _, exists := payload[forbidden]; exists {
+			return nil, ErrJWTInvalid
+		}
 	}
 	revokedDevice := jsonString(payload["revoked_device_id"])
 	if revokedDevice == "" {
@@ -340,8 +422,8 @@ func (v *JWKSVerifier) VerifyLogoutToken(ctx context.Context, rawToken string) (
 	var authGenPtr *int
 	for _, agKey := range []string{"auth_gen", "authGeneration"} {
 		if rawAG, exists := payload[agKey]; exists {
-			ag, ok := jsonInt64(rawAG)
-			if !ok || ag <= 0 {
+			ag, ok := jsonExactInt64(rawAG)
+			if !ok || ag <= 0 || ag >= maxSafeInt64 || ag >= int64(math.MaxInt) {
 				return nil, ErrJWTInvalid
 			}
 			val := int(ag)
@@ -350,7 +432,12 @@ func (v *JWKSVerifier) VerifyLogoutToken(ctx context.Context, rawToken string) (
 		}
 	}
 
+	kind := LogoutKindAccount
+	if revokedDevice != "" {
+		kind = LogoutKindDevice
+	}
 	return &LogoutClaims{
+		Kind:            kind,
 		Sub:             sub,
 		OrgID:           orgID,
 		JTI:             jti,
@@ -667,6 +754,9 @@ func jsonBool(v any) (bool, bool) {
 func jsonInt64(v any) (int64, bool) {
 	switch n := v.(type) {
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
 		return int64(n), true
 	case int64:
 		return n, true
@@ -675,6 +765,42 @@ func jsonInt64(v any) (int64, bool) {
 	case json.Number:
 		i, err := n.Int64()
 		return i, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func jsonExactInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		if n < -float64(maxSafeInt64) || n > float64(maxSafeInt64) {
+			return 0, false
+		}
+		i := int64(n)
+		if i > int64(math.MaxInt) || i < int64(math.MinInt) {
+			return 0, false
+		}
+		return i, true
+	case int64:
+		if n < -maxSafeInt64 || n > maxSafeInt64 || n > int64(math.MaxInt) || n < int64(math.MinInt) {
+			return 0, false
+		}
+		return n, true
+	case int:
+		i := int64(n)
+		if i < -maxSafeInt64 || i > maxSafeInt64 {
+			return 0, false
+		}
+		return i, true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil || i < -maxSafeInt64 || i > maxSafeInt64 || i > int64(math.MaxInt) || i < int64(math.MinInt) {
+			return 0, false
+		}
+		return i, true
 	default:
 		return 0, false
 	}

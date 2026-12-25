@@ -45,13 +45,17 @@ type Proof struct {
 }
 
 type VerifiedIdentity struct {
-	UserID         string
-	EmployeeID     string
-	OrgID          string
-	Name           string
-	DeviceID       string
-	AuthGeneration int
-	IssuedAtSec    int64
+	UserID               string
+	EmployeeID           string
+	OrgID                string
+	Name                 string
+	DeviceID             string
+	AuthGeneration       int
+	ProductVersion       int
+	RemoteControlVersion int
+	HasRemoteControl     bool
+	Managed              bool
+	IssuedAtSec          int64
 }
 
 type AdminRejectedError struct {
@@ -410,15 +414,27 @@ func (g *AdminGuard) takeTokenOrWait() time.Duration {
 }
 
 type employeeMeResponse struct {
-	ID             json.RawMessage `json:"id"`
-	Name           string          `json:"name"`
-	OrgID          string          `json:"orgId"`
-	EmployeeID     *string         `json:"employeeId"`
-	EmployeeIDAlt  *string         `json:"employee_id"`
-	DeviceID       string          `json:"deviceId"`
-	AuthGeneration *int            `json:"authGeneration"`
-	Capabilities   *struct {
-		AssistantRelay *bool `json:"assistantRelay"`
+	ID                  json.RawMessage `json:"id"`
+	Name                string          `json:"name"`
+	OrgID               string          `json:"orgId"`
+	EmployeeID          *string         `json:"employeeId"`
+	EmployeeIDAlt       *string         `json:"employee_id"`
+	DeviceID            string          `json:"deviceId"`
+	AuthGeneration      *int            `json:"authGeneration"`
+	Managed             *bool           `json:"managed"`
+	ProductVersion      *int            `json:"productVersion"`
+	ProductVersionSnake *int            `json:"product_version"`
+	ProductVersions     *struct {
+		PersonalAgent *int `json:"personalAgent"`
+		RemoteControl *int `json:"remoteControl"`
+	} `json:"productVersions"`
+	Entitlements *struct {
+		PersonalAgent *bool `json:"personalAgent"`
+		RemoteControl *bool `json:"remoteControl"`
+	} `json:"entitlements"`
+	Capabilities *struct {
+		AssistantRelay     *bool `json:"assistantRelay"`
+		StudioRemoteBridge *bool `json:"studioRemoteBridge"`
 	} `json:"capabilities"`
 }
 
@@ -433,9 +449,23 @@ func parseEmployeeMe(body []byte, verifiedAccessToken, headerDeviceID string) (*
 		return nil, fmt.Errorf("%w: missing user id", ErrInvalidAdminResponse)
 	}
 
-	// Backward-compatible capability check:
-	// Missing capabilities or missing assistantRelay defaults to true (Level 0 Zero-Touch Admin).
-	if me.Capabilities != nil && me.Capabilities.AssistantRelay != nil && !*me.Capabilities.AssistantRelay {
+	// Backward-compatible capability & Phase 3 entitlement check:
+	// Reject whenever capabilities.assistantRelay, capabilities.studioRemoteBridge,
+	// or entitlements.personalAgent is explicitly false (or missing on a managed org).
+	// Missing all fields still defaults to allowed for Level 0 Zero-Touch legacy Admin.
+	if me.Capabilities != nil {
+		if me.Capabilities.AssistantRelay != nil && !*me.Capabilities.AssistantRelay {
+			return nil, ErrAssistantRelayForbidden
+		}
+		if me.Capabilities.StudioRemoteBridge != nil && !*me.Capabilities.StudioRemoteBridge {
+			return nil, ErrAssistantRelayForbidden
+		}
+	}
+	if me.Entitlements != nil && me.Entitlements.PersonalAgent != nil && !*me.Entitlements.PersonalAgent {
+		return nil, ErrAssistantRelayForbidden
+	}
+	managed := me.Managed != nil && *me.Managed
+	if managed && (me.Entitlements == nil || me.Entitlements.PersonalAgent == nil || !*me.Entitlements.PersonalAgent) {
 		return nil, ErrAssistantRelayForbidden
 	}
 
@@ -447,8 +477,8 @@ func parseEmployeeMe(body []byte, verifiedAccessToken, headerDeviceID string) (*
 	}
 
 	// Admin has already cryptographically verified verifiedAccessToken to return 200 OK.
-	// Extract authGeneration and deviceId hints if Admin /me didn't serialize them directly.
-	jwtDev, jwtAG := extractAdminJWTHints(verifiedAccessToken)
+	// Extract hints if Admin /me didn't serialize them directly.
+	jwtDev, jwtAG, jwtPV, jwtRCV := extractAdminJWTHints(verifiedAccessToken)
 
 	deviceID := strings.TrimSpace(headerDeviceID)
 	if deviceID == "" {
@@ -459,8 +489,26 @@ func parseEmployeeMe(body []byte, verifiedAccessToken, headerDeviceID string) (*
 	}
 
 	authGen := jwtAG
-	if me.AuthGeneration != nil {
+	if me.AuthGeneration != nil && *me.AuthGeneration >= 0 {
 		authGen = *me.AuthGeneration
+	}
+
+	productVersion := jwtPV
+	if me.ProductVersions != nil && me.ProductVersions.PersonalAgent != nil && *me.ProductVersions.PersonalAgent >= 0 {
+		productVersion = *me.ProductVersions.PersonalAgent
+	} else if me.ProductVersionSnake != nil && *me.ProductVersionSnake >= 0 {
+		productVersion = *me.ProductVersionSnake
+	} else if me.ProductVersion != nil && *me.ProductVersion >= 0 {
+		productVersion = *me.ProductVersion
+	}
+
+	remoteControlVersion := jwtRCV
+	if me.ProductVersions != nil && me.ProductVersions.RemoteControl != nil && *me.ProductVersions.RemoteControl >= 0 {
+		remoteControlVersion = *me.ProductVersions.RemoteControl
+	}
+	hasRemoteControl := true
+	if me.Entitlements != nil && me.Entitlements.RemoteControl != nil {
+		hasRemoteControl = *me.Entitlements.RemoteControl
 	}
 
 	name := strings.TrimSpace(me.Name)
@@ -469,12 +517,16 @@ func parseEmployeeMe(body []byte, verifiedAccessToken, headerDeviceID string) (*
 	}
 
 	return &VerifiedIdentity{
-		UserID:         userID,
-		EmployeeID:     empID,
-		OrgID:          strings.TrimSpace(me.OrgID),
-		Name:           name,
-		DeviceID:       deviceID,
-		AuthGeneration: authGen,
+		UserID:               userID,
+		EmployeeID:           empID,
+		OrgID:                strings.TrimSpace(me.OrgID),
+		Name:                 name,
+		DeviceID:             deviceID,
+		AuthGeneration:       authGen,
+		ProductVersion:       productVersion,
+		RemoteControlVersion: remoteControlVersion,
+		HasRemoteControl:     hasRemoteControl,
+		Managed:              managed,
 	}, nil
 }
 
@@ -493,28 +545,38 @@ func parseStringOrNumber(raw json.RawMessage) string {
 	return ""
 }
 
-func extractAdminJWTHints(token string) (deviceID string, authGeneration int) {
+func extractAdminJWTHints(token string) (deviceID string, authGeneration, productVersion, remoteControlVersion int) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 || len(parts[1]) > 16384 {
-		return "", 0
+		return "", 0, 0, 0
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", 0
+		return "", 0, 0, 0
 	}
 	var claims struct {
-		DeviceID       string `json:"deviceId"`
-		PortalDeviceID string `json:"portalDeviceId"`
-		AuthGeneration int    `json:"authGeneration"`
+		DeviceID             string `json:"deviceId"`
+		PortalDeviceID       string `json:"portalDeviceId"`
+		AuthGeneration       int    `json:"authGeneration"`
+		ProductVersion       int    `json:"product_version"`
+		RemoteControlVersion int    `json:"remote_control_version"`
 	}
 	if err := json.Unmarshal(raw, &claims); err != nil {
-		return "", 0
+		return "", 0, 0, 0
 	}
 	dev := strings.TrimSpace(claims.DeviceID)
 	if dev == "" {
 		dev = strings.TrimSpace(claims.PortalDeviceID)
 	}
-	return dev, claims.AuthGeneration
+	pv := claims.ProductVersion
+	if pv < 0 {
+		pv = 0
+	}
+	rcv := claims.RemoteControlVersion
+	if rcv < 0 {
+		rcv = 0
+	}
+	return dev, claims.AuthGeneration, pv, rcv
 }
 
 func extractDeviceIDHeader(headers map[string]string) string {

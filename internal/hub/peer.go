@@ -28,17 +28,20 @@ type PeerConfig struct {
 }
 
 type PeerIdentity struct {
-	Role           string
-	OrgID          string
-	UserID         string
-	EmployeeID     string
-	DeviceID       string
-	AuthGeneration int
-	IssuedAtSec    int64
-	HostID         string
-	PeerID         string
-	HostNodeID     string // for mobile connected to host on another node
-	ExpiresAtMs    int64
+	Role                 string
+	OrgID                string
+	UserID               string
+	EmployeeID           string
+	DeviceID             string
+	AuthGeneration       int
+	ProductVersion       int
+	RemoteControlVersion int
+	NoRemoteControl      bool
+	IssuedAtSec          int64
+	HostID               string
+	PeerID               string
+	HostNodeID           string // for mobile connected to host on another node
+	ExpiresAtMs          int64
 }
 
 type Peer struct {
@@ -54,11 +57,14 @@ type Peer struct {
 	peerID     string
 	hostNodeID string
 
-	metaMu      sync.RWMutex
-	deviceID    string
-	authGen     int
-	issuedAtSec int64
-	expiresAtMs atomic.Int64
+	metaMu               sync.RWMutex
+	deviceID             string
+	authGen              int
+	productVersion       int
+	remoteControlVersion int
+	hasRemoteControl     bool
+	issuedAtSec          int64
+	expiresAtMs          atomic.Int64
 
 	qMu         sync.Mutex
 	queue       [][]byte
@@ -117,11 +123,14 @@ func newPeer(
 		employeeID: id.EmployeeID,
 		hostID:     id.HostID,
 		peerID:     id.PeerID,
-		hostNodeID: id.HostNodeID,
-		deviceID:    id.DeviceID,
-		authGen:     id.AuthGeneration,
-		issuedAtSec: id.IssuedAtSec,
-		notify:      make(chan struct{}, 1),
+		hostNodeID:           id.HostNodeID,
+		deviceID:             id.DeviceID,
+		authGen:              id.AuthGeneration,
+		productVersion:       id.ProductVersion,
+		remoteControlVersion: id.RemoteControlVersion,
+		hasRemoteControl:     !id.NoRemoteControl,
+		issuedAtSec:          id.IssuedAtSec,
+		notify:               make(chan struct{}, 1),
 		done:       make(chan struct{}),
 		onMessage:  onMessage,
 		onClose:    onClose,
@@ -157,18 +166,21 @@ func (p *Peer) AuthGeneration() int {
 	return p.authGen
 }
 
-func (p *Peer) AuthState() (deviceID string, authGen int, issuedAtSec int64) {
+func (p *Peer) AuthSnapshot() (deviceID string, authGen, productVersion, remoteControlVersion int, hasRemoteControl bool, issuedAtSec int64) {
 	p.metaMu.RLock()
 	defer p.metaMu.RUnlock()
-	return p.deviceID, p.authGen, p.issuedAtSec
+	return p.deviceID, p.authGen, p.productVersion, p.remoteControlVersion, p.hasRemoteControl, p.issuedAtSec
 }
 
-func (p *Peer) UpdateAuth(deviceID string, authGen int, issuedAtSec int64, expiresAtMs int64) {
+func (p *Peer) UpdateAuth(deviceID string, authGen, productVersion, remoteControlVersion int, hasRemoteControl bool, issuedAtSec int64, expiresAtMs int64) {
 	p.metaMu.Lock()
 	if deviceID != "" {
 		p.deviceID = deviceID
 	}
 	p.authGen = authGen
+	p.productVersion = productVersion
+	p.remoteControlVersion = remoteControlVersion
+	p.hasRemoteControl = hasRemoteControl
 	if issuedAtSec > 0 {
 		p.issuedAtSec = issuedAtSec
 	}
