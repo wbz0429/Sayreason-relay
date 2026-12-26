@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -82,6 +83,7 @@ type Config struct {
 	TicketGraceWindow    time.Duration
 	GraceRenewalTTL      time.Duration
 	InternalRevokeSecret string
+	PolicyStateFile      string
 
 	// WebSocket & Hub limits
 	MaxFrameBytes   int64
@@ -213,6 +215,7 @@ func LoadFromEnv() (Config, error) {
 		return cfg, err
 	}
 	cfg.InternalRevokeSecret = strings.TrimSpace(os.Getenv("RELAY_INTERNAL_SECRET"))
+	cfg.PolicyStateFile = strings.TrimSpace(os.Getenv("RELAY_POLICY_STATE_FILE"))
 
 	if err := parseEnvInt64("RELAY_MAX_FRAME_BYTES", &cfg.MaxFrameBytes); err != nil {
 		return cfg, err
@@ -391,6 +394,11 @@ func (c Config) Validate() error {
 	}
 	if c.DrainBatchSize <= 0 {
 		return fmt.Errorf("RELAY_DRAIN_BATCH_SIZE must be > 0")
+	}
+	if c.PolicyStateFile != "" {
+		if !filepath.IsAbs(c.PolicyStateFile) || c.EffectiveIssuer() == "" {
+			return fmt.Errorf("RELAY_POLICY_STATE_FILE requires an absolute path and Admin issuer")
+		}
 	}
 	return nil
 }
