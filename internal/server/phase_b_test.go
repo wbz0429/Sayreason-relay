@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1082,5 +1084,67 @@ func TestPhaseB_PolicyChangedPersonalAgentAndRemoteControl(t *testing.T) {
 	rForeign, _ := postPolicyChanged(foreignTok)
 	if rForeign.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected foreign product rejected 400, got %d", rForeign.StatusCode)
+	}
+}
+
+func TestPhaseB_PolicyStateFileWebhookPersistenceAndRetry(t *testing.T) {
+	env := newSSOTestEnv(t, config.AuthModeJWKSOnly, config.BrandSayreason, false)
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "product-versions.json")
+	if err := env.revocations.AttachPolicyStateFile(stateFile); err != nil {
+		t.Fatalf("AttachPolicyStateFile failed: %v", err)
+	}
+
+	now := time.Now().Unix()
+	policyEvent := auth.PolicyChangedEvent(env.issuer)
+	postLogout := func(tok string) (*http.Response, map[string]any) {
+		t.Helper()
+		form := url.Values{"logout_token": {tok}}.Encode()
+		resp, err := http.Post(env.httpSrv.URL+"/v1/auth/backchannel-logout", "application/x-www-form-urlencoded", strings.NewReader(form))
+		if err != nil {
+			t.Fatalf("post backchannel-logout: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp, out
+	}
+
+	// 1. Make parent dir read-only so atomic temp file creation fails -> must return 503 and NOT claim JTI!
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	tok := env.signAdminJWT(t, "logout+jwt", map[string]any{
+		"iss":             env.issuer,
+		"aud":             "assistant-relay",
+		"sub":             "u_persist",
+		"org_id":          "org_stage_a",
+		"jti":             "revoke_persist_retry_jti",
+		"product":         auth.ProductPersonalAgent,
+		"product_version": 2,
+		"events":          map[string]any{policyEvent: map[string]any{}},
+		"iat":             now,
+		"exp":             now + 120,
+	})
+	rFail, _ := postLogout(tok)
+	_ = os.Chmod(dir, 0o700)
+	if rFail.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on policy state write failure, got %d", rFail.StatusCode)
+	}
+
+	// 2. Retry same JTI after directory is writable -> must succeed (not treated as idempotent replay!) and persist to disk.
+	rOk, outOk := postLogout(tok)
+	if rOk.StatusCode != http.StatusOK || outOk["idempotent"] == true || outOk["minProductVersion"] != float64(3) {
+		t.Fatalf("expected retry after disk recovery to succeed with minProductVersion=3, got %d %+v", rOk.StatusCode, outOk)
+	}
+	reloaded := auth.NewRevocationStore(time.Hour, nil)
+	if err := reloaded.AttachPolicyStateFile(stateFile); err != nil {
+		t.Fatalf("reload stateFile failed: %v", err)
+	}
+	if !reloaded.IsRevoked(&auth.TicketClaims{Org: "org_stage_a", Sub: "u_persist", AG: 1, PV: 2}) {
+		t.Fatal("expected persisted revocation active after restart")
+	}
+	if reloaded.IsRevoked(&auth.TicketClaims{Org: "org_stage_a", Sub: "u_persist", AG: 1, PV: 3}) {
+		t.Fatal("expected pv=3 allowed after restart")
 	}
 }

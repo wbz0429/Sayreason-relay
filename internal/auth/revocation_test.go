@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -123,5 +125,88 @@ func TestRevocationStoreProductRules(t *testing.T) {
 	store2.mu.RUnlock()
 	if ruleCount != 1 {
 		t.Fatalf("pruneLocked aliasing regression: expected 1 live rule, got %d", ruleCount)
+	}
+}
+
+func TestRevocationStorePolicyStateFilePersistence(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "product-versions.json")
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+
+	// 1. Relative path is rejected.
+	sBad := NewRevocationStore(time.Hour, func() time.Time { return now })
+	if err := sBad.AttachPolicyStateFile("product-versions.json"); err == nil {
+		t.Fatal("expected relative path rejected")
+	}
+
+	// 2. Non-existent file is initialized to empty JSON array [] with 0600 permissions.
+	store := NewRevocationStore(time.Hour, func() time.Time { return now })
+	if err := store.AttachPolicyStateFile(statePath); err != nil {
+		t.Fatalf("AttachPolicyStateFile init failed: %v", err)
+	}
+	rawInit, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read initialized file: %v", err)
+	}
+	if string(rawInit) != "[]\n" {
+		t.Fatalf("expected []\\n init file, got %q", string(rawInit))
+	}
+
+	// 3. Persist personalAgent & remoteControl revocations and verify reload after restart + past TTL.
+	adv1, min1, err := store.RevokeProductWithOrgAtPersist("org_a", "u1", ProductPersonalAgent, 2, now.Unix())
+	if err != nil || !adv1 || min1 == nil || *min1 != 3 {
+		t.Fatalf("persist personalAgent failed: adv=%v min=%v err=%v", adv1, min1, err)
+	}
+	adv2, min2, err := store.RevokeProductWithOrgAtPersist("org_a", "u2", ProductRemoteControl, 4, now.Unix())
+	if err != nil || !adv2 || min2 == nil || *min2 != 5 {
+		t.Fatalf("persist remoteControl failed: adv=%v min=%v err=%v", adv2, min2, err)
+	}
+
+	// Advance clock way past TTL (24h) -> persisted product rules MUST NOT expire!
+	later := now.Add(24 * time.Hour)
+	reloaded := NewRevocationStore(time.Hour, func() time.Time { return later })
+	if err := reloaded.AttachPolicyStateFile(statePath); err != nil {
+		t.Fatalf("AttachPolicyStateFile reload failed: %v", err)
+	}
+	if !reloaded.IsRevoked(&TicketClaims{Org: "org_a", Sub: "u1", AG: 1, PV: 2, IAT: later.Unix()}) {
+		t.Fatal("expected reloaded personalAgent pv=2 to stay revoked past TTL")
+	}
+	if reloaded.IsRevoked(&TicketClaims{Org: "org_a", Sub: "u1", AG: 1, PV: 3, IAT: later.Unix()}) {
+		t.Fatal("expected reloaded personalAgent pv=3 allowed")
+	}
+	if !reloaded.IsRevoked(&TicketClaims{Org: "org_a", Sub: "u2", AG: 1, PV: 1, RCV: 4, IAT: later.Unix()}) {
+		t.Fatal("expected reloaded remoteControl rcv=4 revoked")
+	}
+	if reloaded.IsRevoked(&TicketClaims{Org: "org_a", Sub: "u2", AG: 1, PV: 1, RCV: 5, IAT: later.Unix()}) {
+		t.Fatal("expected reloaded remoteControl rcv=5 allowed")
+	}
+	if swept := reloaded.Sweep(); swept != 0 {
+		t.Fatalf("expected persisted product rules not swept, got %d", swept)
+	}
+
+	// 4. Backward-compatible loading of colleague schema without min_product_version.
+	compatPath := filepath.Join(dir, "compat.json")
+	if err := os.WriteFile(compatPath, []byte(`[{"org":"org_x","user":"u_compat","product":"personalAgent","product_version":2}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sCompat := NewRevocationStore(time.Hour, func() time.Time { return now })
+	if err := sCompat.AttachPolicyStateFile(compatPath); err != nil {
+		t.Fatalf("compat attach failed: %v", err)
+	}
+	if !sCompat.IsRevoked(&TicketClaims{Org: "org_x", Sub: "u_compat", AG: 1, PV: 2}) {
+		t.Fatal("expected compat pv=2 revoked")
+	}
+	if sCompat.IsRevoked(&TicketClaims{Org: "org_x", Sub: "u_compat", AG: 1, PV: 3}) {
+		t.Fatal("expected compat pv=3 allowed")
+	}
+
+	// 5. Corrupt JSON file fails closed.
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte(`{not-an-array`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sCorrupt := NewRevocationStore(time.Hour, func() time.Time { return now })
+	if err := sCorrupt.AttachPolicyStateFile(corruptPath); err == nil {
+		t.Fatal("expected corrupt policy state file to fail closed")
 	}
 }

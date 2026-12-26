@@ -60,6 +60,31 @@ func TestConfigValidation(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error for tiny MaxFrameBytes")
 	}
+	cfg = Default()
+	cfg.PolicyStateFile = "relative/product-versions.json"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error for relative RELAY_POLICY_STATE_FILE")
+	}
+	cfg = Default()
+	cfg.PolicyStateFile = "/var/lib/sayreason-relay/product-versions.json"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected absolute RELAY_POLICY_STATE_FILE valid, got %v", err)
+	}
+}
+
+func TestPolicyStateFileEnvLoad(t *testing.T) {
+	t.Setenv("RELAY_POLICY_STATE_FILE", "/tmp/sayreason-policy-state.json")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv with RELAY_POLICY_STATE_FILE failed: %v", err)
+	}
+	if cfg.PolicyStateFile != "/tmp/sayreason-policy-state.json" {
+		t.Fatalf("unexpected PolicyStateFile: %q", cfg.PolicyStateFile)
+	}
+	t.Setenv("RELAY_POLICY_STATE_FILE", "product-versions.json")
+	if _, err := LoadFromEnv(); err == nil {
+		t.Fatal("expected relative RELAY_POLICY_STATE_FILE to fail LoadFromEnv")
+	}
 }
 
 func TestSayreasonBrandDefaultAdminBaseURL(t *testing.T) {

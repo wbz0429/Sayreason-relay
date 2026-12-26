@@ -61,6 +61,13 @@ func main() {
 	}
 
 	revocations := auth.NewRevocationStore(cfg.TicketTTL+cfg.TicketGraceWindow, nil)
+	if cfg.PolicyStateFile != "" {
+		if err := revocations.AttachPolicyStateFile(cfg.PolicyStateFile); err != nil {
+			logger.Error("failed to initialize persistent policy state file", "path", cfg.PolicyStateFile, "err", err)
+			os.Exit(1)
+		}
+		logger.Info("loaded persistent policy state file", "path", cfg.PolicyStateFile)
+	}
 	guard := auth.NewAdminGuard(auth.AdminGuardOptions{
 		AdminBaseURL:   cfg.AdminBaseURL,
 		MaxQPS:         cfg.AdminMaxQPS,

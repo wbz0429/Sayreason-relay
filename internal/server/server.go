@@ -748,7 +748,13 @@ func (s *Server) handleBackchannelLogout(w http.ResponseWriter, r *http.Request)
 	if claims.Kind == auth.LogoutKindProduct && claims.ProductVersion != nil {
 		revokedVersion := *claims.ProductVersion
 		revokedAtSec := claims.IAT
-		advanced, minPV := s.revocations.RevokeProductWithOrgAt(claims.OrgID, claims.Sub, claims.Product, revokedVersion, revokedAtSec)
+		advanced, minPV, persistErr := s.revocations.RevokeProductWithOrgAtPersist(claims.OrgID, claims.Sub, claims.Product, revokedVersion, revokedAtSec)
+		if persistErr != nil {
+			s.revocations.UnclaimLogoutJTI(claims.JTI)
+			s.log.Error("failed to persist policy-changed revocation", "userId", claims.Sub, "product", claims.Product, "err", persistErr)
+			writeError(w, http.StatusServiceUnavailable, "POLICY_STATE_UNAVAILABLE", "Failed to persist policy-changed state")
+			return
+		}
 		if !advanced {
 			resp := map[string]any{
 				"ok":             true,

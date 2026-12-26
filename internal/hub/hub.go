@@ -1328,8 +1328,11 @@ func (h *Hub) handleBrokerEvent(ev broker.RelayEvent) {
 func (h *Hub) handleBrokerRevocation(ev broker.RevocationEvent) {
 	if h.opts.Revocations != nil {
 		if ev.Product != "" {
-			advanced, minPV := h.opts.Revocations.RevokeProductWithOrgAt(ev.OrgID, ev.UserID, ev.Product, ev.RevokedProductVersion, ev.RevokedAtSec)
-			if !advanced {
+			advanced, minPV, persistErr := h.opts.Revocations.RevokeProductWithOrgAtPersist(ev.OrgID, ev.UserID, ev.Product, ev.RevokedProductVersion, ev.RevokedAtSec)
+			if persistErr != nil {
+				h.log.Warn("failed to persist broker policy-changed revocation", "userId", ev.UserID, "product", ev.Product, "err", persistErr)
+			}
+			if !advanced && persistErr == nil {
 				return
 			}
 			if ev.MinProductVersion == nil && minPV != nil {
